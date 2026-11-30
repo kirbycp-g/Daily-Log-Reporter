@@ -20,9 +20,21 @@ inputs:
     required: false
     default: ""
   model:
-    description: "Gemini model for Google ADK agents."
+    description: "Primary Gemini analysis model for Google ADK specialist agents."
     required: false
-    default: "gemini-2.5-flash"
+    default: "gemini-3.8-flash"
+  fast_model:
+    description: "Fast/low-cost Gemini model tier for summary extraction and ADK compaction."
+    required: false
+    default: "gemini-3.5-flash-lite"
+  synthesis_model:
+    description: "Executive synthesis Gemini model tier."
+    required: false
+    default: "gemini-3.8-flash"
+  approval_policy:
+    description: "Human-in-the-Loop approval policy: auto or strict."
+    required: false
+    default: "auto"
   force_regenerate:
     description: "Regenerate closed historical periods already cached in the archive."
     required: false
@@ -88,7 +100,10 @@ runs:
         LOG_DIR: ${{ inputs.log_dir }}
         REPORT_MODE: ${{ inputs.report_mode }}
         TARGET_DATE: ${{ inputs.target_date }}
-        GEMINI_MODEL: ${{ inputs.model }}
+        FAST_MODEL: ${{ inputs.fast_model }}
+        ANALYSIS_MODEL: ${{ inputs.model }}
+        SYNTHESIS_MODEL: ${{ inputs.synthesis_model }}
+        APPROVAL_POLICY: ${{ inputs.approval_policy }}
         FORCE_REGEN: ${{ inputs.force_regenerate }}
         ARCHIVE_PATH: ${{ inputs.archive_path }}
         MARKDOWN_DIR: ${{ inputs.markdown_dir }}
@@ -110,7 +125,10 @@ runs:
           generate
           --log-repo "$LOG_DIR"
           --mode "$REPORT_MODE"
-          --model "$GEMINI_MODEL"
+          --fast-model "$FAST_MODEL"
+          --analysis-model "$ANALYSIS_MODEL"
+          --synthesis-model "$SYNTHESIS_MODEL"
+          --approval-policy "$APPROVAL_POLICY"
           --site-dir "$ACTION_SITE_DIR"
           --output-dir "$OUTPUT_DIR"
         )

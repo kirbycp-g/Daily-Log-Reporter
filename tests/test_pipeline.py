@@ -1,14 +1,22 @@
-"""Tests for Google ADK multi-agent pipeline structure and deterministic execution."""
+"""Tests for Google ADK multi-agent pipeline topology, strategic routing, App config, and offline execution."""
 
 from __future__ import annotations
 
 import datetime
 from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
+from google.adk.apps.app import App
 
+from daily_log_reporter.agent import app as interactive_app
 from daily_log_reporter.agent import root_agent
 from daily_log_reporter.parser import parse_log_files_map, slice_period
-from daily_log_reporter.periods import week_period_for_date
-from daily_log_reporter.pipeline import analyze_period, build_adk_reporting_pipeline
+from daily_log_reporter.periods import month_period_for_date, week_period_for_date
+from daily_log_reporter.pipeline import (
+    analyze_period,
+    build_adk_reporting_app,
+    build_adk_reporting_pipeline,
+)
+from daily_log_reporter.plugins import DailyLogGovernancePlugin
+from daily_log_reporter.routing import ModelRoutingPolicy, select_routing_for_period
 from daily_log_reporter.schemas import (
     ExecutiveSynthesisOutput,
     MissedOpportunitiesOutput,
@@ -18,8 +26,14 @@ from daily_log_reporter.schemas import (
 from test_parser import SAMPLE_LOG
 
 
-def test_adk_pipeline_topology():
-    pipeline = build_adk_reporting_pipeline(model="gemini-2.5-flash")
+def test_adk_pipeline_topology_and_strategic_model_routing():
+    policy = ModelRoutingPolicy(
+        fast_model="gemini-3.5-flash-lite",
+        analysis_model="gemini-3.8-flash",
+        synthesis_model="gemini-3.1-pro",
+        compaction_model="gemini-3.5-flash-lite",
+    )
+    pipeline = build_adk_reporting_pipeline(routing=policy)
     assert isinstance(pipeline, SequentialAgent)
     assert len(pipeline.sub_agents) == 2
 
@@ -28,6 +42,7 @@ def test_adk_pipeline_topology():
     assert isinstance(synthesizer, LlmAgent)
     assert synthesizer.output_schema is ExecutiveSynthesisOutput
     assert synthesizer.output_key == "executive_synthesis"
+    assert synthesizer.model == "gemini-3.1-pro"
 
     assert len(parallel_squad.sub_agents) == 3
     names = [a.name for a in parallel_squad.sub_agents]
@@ -36,6 +51,10 @@ def test_adk_pipeline_topology():
         "PatternAndImprovementAgent",
         "MissedOpportunitiesAgent",
     ]
+    # Strategic routing assigns fast tier to WorkSummaryAgent and analysis tier to specialist forensics
+    models = [a.model for a in parallel_squad.sub_agents]
+    assert models == ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.8-flash"]
+
     schemas = [a.output_schema for a in parallel_squad.sub_agents]
     assert schemas == [
         WorkSummaryOutput,
@@ -46,13 +65,40 @@ def test_adk_pipeline_topology():
     assert keys == ["work_summary", "pattern_insights", "missed_opportunities"]
 
 
-def test_adk_root_agent_exposed():
+def test_adk_app_wraps_compaction_caching_resumability_and_governance_plugin():
+    app, plugin = build_adk_reporting_app()
+    assert isinstance(app, App)
+    assert isinstance(plugin, DailyLogGovernancePlugin)
+    assert app.events_compaction_config is not None
+    assert app.context_cache_config is not None
+    assert app.resumability_config is not None
+    assert app.resumability_config.is_resumable is True
+    assert len(app.plugins) == 1
+
+
+def test_dynamic_routing_escalates_on_monthly_window():
+    parsed = parse_log_files_map({"2026-11-log.md": SAMPLE_LOG}, ref_date=datetime.date(2026, 11, 22))
+    w_slice = slice_period(parsed, week_period_for_date(datetime.date(2026, 11, 22)))
+    m_slice = slice_period(parsed, month_period_for_date(datetime.date(2026, 11, 22)))
+
+    w_route = select_routing_for_period(w_slice)
+    m_route = select_routing_for_period(m_slice)
+    assert w_route.synthesis_thinking_level == "MEDIUM"
+    assert m_route.synthesis_thinking_level == "HIGH"
+
+
+def test_adk_root_agent_and_interactive_app_exposed():
     assert isinstance(root_agent, LlmAgent)
     assert root_agent.name == "DailyLogReporterAssistant"
-    assert len(root_agent.tools) == 1
+    assert len(root_agent.tools) == 4
+    assert isinstance(interactive_app, App)
+    assert interactive_app.events_compaction_config is not None
+    assert interactive_app.context_cache_config is not None
+    assert interactive_app.resumability_config.is_resumable is True
+    assert len(interactive_app.plugins) == 1
 
 
-def test_mock_pipeline_end_to_end():
+def test_mock_pipeline_end_to_end(tmp_path):
     parsed = parse_log_files_map(
         {"2026-11-log.md": SAMPLE_LOG},
         ref_date=datetime.date(2026, 11, 22),
@@ -60,7 +106,7 @@ def test_mock_pipeline_end_to_end():
     spec = week_period_for_date(datetime.date(2026, 11, 22))
     p_slice = slice_period(parsed, spec)
 
-    report = analyze_period(p_slice, mock_llm=True)
+    report = analyze_period(p_slice, mock_llm=True, memory_db_path=tmp_path / "memory.db")
     assert report.period_id == "2026-W47"
     assert report.metrics.completed_tasks_count == 2
     assert report.metrics.stale_tasks_count == 1

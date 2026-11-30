@@ -1,0 +1,23 @@
+github_owner = "your-github-username"
+daily_log_repo = "Daily-Log"
+reporter_repo  = "your-github-username/Daily-Log-Reporter"
+reporter_ref   = "main"
+
+# Strategic multi-model routing tiers
+gemini_fast_model      = "gemini-3.5-flash-lite"
+gemini_analysis_model  = "gemini-3.8-flash"
+gemini_synthesis_model = "gemini-3.8-flash"
+
+# Optional Human-in-the-Loop GitHub Pages deployment approval
+require_hitl_deployment_approval = false
+hitl_reviewer_user_ids           = []
+
+# Optional Google Cloud Run Job + Cloud Trace + Secret Manager provisioning
+enable_gcp_runtime = false
+gcp_project_id     = ""
+gcp_region         = "us-central1"
+container_image    = ""
+
+# Supply secrets ONLY via environment variables (never commit secrets in tfvars!):
+#   export TF_VAR_gemini_api_key="..."
+#   export TF_VAR_report_passphrase="..."

@@ -1,70 +1,84 @@
-"""Standard Google ADK `root_agent` entrypoint (compatible with `adk web` and `adk run`)."""
+"""Standard Google ADK `root_agent` and `app` entrypoints (compatible with `adk web` and `adk run`).
+
+Features:
+  - Guided error-recovery tools (no raw crash exceptions on bad dates or missing env vars)
+  - Native ADK Human-in-the-Loop (HITL) confirmation tool (`propose_backlog_promotion`)
+  - ADK App wrapping EventsCompactionConfig, ContextCacheConfig, ResumabilityConfig,
+    and DailyLogGovernancePlugin (prompt-injection guardrails, PII redaction, OTEL tracing).
+"""
 
 from __future__ import annotations
 
-import datetime
 import os
-from pathlib import Path
-from typing import Dict
 
 from google.adk.agents import LlmAgent
+from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.apps.app import App, EventsCompactionConfig, ResumabilityConfig
+from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
+from google.adk.models.google_llm import Gemini
 
-from daily_log_reporter.parser import (
-    format_historical_context,
-    format_period_dossier,
-    load_daily_log_from_dir,
-    load_daily_log_from_github,
-    slice_period,
+from daily_log_reporter.pipeline import APP_NAME, ensure_gemini_env
+from daily_log_reporter.plugins import DailyLogGovernancePlugin
+from daily_log_reporter.routing import DEFAULT_ANALYSIS_MODEL, DEFAULT_COMPACTION_MODEL
+from daily_log_reporter.tools import (
+    get_daily_log_dossier,
+    propose_backlog_promotion,
+    recall_long_term_memories,
+    search_historical_logs,
 )
-from daily_log_reporter.periods import month_period_for_date, week_period_for_date
-from daily_log_reporter.pipeline import DEFAULT_MODEL, ensure_gemini_env
 
 ensure_gemini_env()
 
-
-def get_daily_log_dossier(period_type: str = "weekly", reference_date: str = "") -> Dict[str, str]:
-    """Load and parse the Daily-Log repository for a weekly or monthly reporting window.
-
-    Args:
-        period_type: Either 'weekly' or 'monthly'.
-        reference_date: Optional ISO date YYYY-MM-DD (defaults to today).
-
-    Returns:
-        Dictionary containing the formatted period dossier and recent historical context.
-    """
-    ref = datetime.date.fromisoformat(reference_date) if reference_date else datetime.date.today()
-    log_repo_dir = os.environ.get("DAILY_LOG_DIR")
-    github_repo = os.environ.get("DAILY_LOG_GITHUB_REPO")
-
-    if log_repo_dir and Path(log_repo_dir).is_dir():
-        parsed = load_daily_log_from_dir(Path(log_repo_dir), ref_date=ref)
-    elif github_repo:
-        parsed = load_daily_log_from_github(github_repo, ref_date=ref)
-    else:
-        raise RuntimeError(
-            "Configure DAILY_LOG_DIR (path to a local Daily-Log checkout) or "
-            "DAILY_LOG_GITHUB_REPO (e.g. 'owner/Daily-Log') before querying the agent."
-        )
-
-    spec = month_period_for_date(ref) if period_type.lower() == "monthly" else week_period_for_date(ref)
-    p_slice = slice_period(parsed, spec)
-    return {
-        "period_id": spec.period_id,
-        "label": spec.label,
-        "dossier": format_period_dossier(p_slice),
-        "historical_context": format_historical_context(p_slice),
-    }
-
+INTERACTIVE_TOOLS = [
+    get_daily_log_dossier,
+    search_historical_logs,
+    recall_long_term_memories,
+    propose_backlog_promotion,
+]
 
 root_agent = LlmAgent(
     name="DailyLogReporterAssistant",
-    model=os.environ.get("GEMINI_MODEL", DEFAULT_MODEL),
-    description="Interactive Google ADK agent for querying Daily-Log summaries, repeated patterns, and missed opportunities.",
-    instruction=(
-        "You are the Daily-Log Reporter interactive assistant. Use `get_daily_log_dossier` to load the "
-        "user's weekly or monthly Daily-Log data, then answer questions about completed tasks, workstream "
-        "momentum, repeated tasks to automate or improve, and missed opportunities or dropped follow-ups. "
-        "Always cite specific dates and task items from the log."
+    model=os.environ.get("GEMINI_ANALYSIS_MODEL", DEFAULT_ANALYSIS_MODEL),
+    description=(
+        "Interactive Google ADK work-intelligence assistant with guided tool recovery, "
+        "long-term memory recall, guardrails, and HITL backlog promotion confirmation."
     ),
-    tools=[get_daily_log_dossier],
+    instruction=(
+        "You are the Daily-Log Reporter interactive chief-of-staff assistant.\n"
+        "Use your tools to answer questions about completed tasks, workstream momentum, "
+        "repeated tasks to automate or improve, and missed opportunities:\n"
+        "- Call `get_daily_log_dossier` for weekly or monthly windows.\n"
+        "- Call `search_historical_logs` to look up specific keywords, projects, or stakeholders.\n"
+        "- Call `recall_long_term_memories` to inspect consolidated themes across prior periods.\n"
+        "- Call `propose_backlog_promotion` whenever recommending adding a missed opportunity as a "
+        "Daily-Log task — this triggers mandatory human-in-the-loop approval.\n\n"
+        "ERROR RECOVERY POLICY:\n"
+        "- If any tool returns `status='error'`, read `error_code` and `recovery_hint` carefully, "
+        "self-correct invalid arguments automatically if possible, or relay clear setup steps to the user.\n"
+        "- Always cite exact ISO dates and tasks from the retrieved log data."
+    ),
+    tools=INTERACTIVE_TOOLS,
+)
+
+governance_plugin = DailyLogGovernancePlugin(
+    allowed_tools=[fn.__name__ for fn in INTERACTIVE_TOOLS],
+)
+
+app = App(
+    name=APP_NAME,
+    root_agent=root_agent,
+    plugins=[governance_plugin],
+    events_compaction_config=EventsCompactionConfig(
+        compaction_interval=6,
+        overlap_size=2,
+        summarizer=LlmEventSummarizer(
+            llm=Gemini(model=os.environ.get("GEMINI_COMPACTION_MODEL", DEFAULT_COMPACTION_MODEL))
+        ),
+    ),
+    context_cache_config=ContextCacheConfig(
+        min_tokens=2048,
+        ttl_seconds=1800,
+        cache_intervals=10,
+    ),
+    resumability_config=ResumabilityConfig(is_resumable=True),
 )

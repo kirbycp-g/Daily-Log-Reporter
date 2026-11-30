@@ -1,37 +1,54 @@
-"""Google ADK multi-agent analysis pipeline for Daily-Log reporting.
-
-Architecture (SequentialAgent -> ParallelAgent -> Synthesizer):
-  1. LogAnalysisSquad (ParallelAgent):
-       - WorkSummaryAgent          -> output_schema=WorkSummaryOutput         (output_key="work_summary")
-       - PatternAndImprovementAgent -> output_schema=PatternInsightsOutput    (output_key="pattern_insights")
-       - MissedOpportunitiesAgent  -> output_schema=MissedOpportunitiesOutput (output_key="missed_opportunities")
-  2. ExecutiveSynthesizerAgent (LlmAgent):
-       - Consumes all three specialist outputs from shared ADK session state
-       - Produces headline, 4-dimension health score, priority actions, and standup talking points
-       -> output_schema=ExecutiveSynthesisOutput (output_key="executive_synthesis")
+"""Google ADK multi-agent analysis pipeline with strategic multi-model routing,
+ADK App context compaction & caching, persistent DatabaseSessionService,
+SQLite long-term memory with background async consolidation, guardrails, and OTEL tracing.
 """
 
 from __future__ import annotations
 
 import asyncio
 import datetime
-import json
 import os
 import re
+import time
 import uuid
 from collections import Counter, defaultdict
-from typing import Any, List, Optional, Type, TypeVar
+from pathlib import Path
+from typing import Any, List, Optional, Tuple, Type, TypeVar
 
 from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
+from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.apps.app import App, EventsCompactionConfig, ResumabilityConfig
+from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
+from google.adk.models.google_llm import Gemini
 from google.adk.runners import Runner
-from google.adk.sessions import InMemorySessionService
 from google.genai import types
 from pydantic import BaseModel
 
+from daily_log_reporter.memory_store import (
+    BackgroundMemoryConsolidator,
+    SqliteMemoryService,
+    create_persistent_session_service,
+    recall_long_term_memory_context,
+)
+from daily_log_reporter.observability import (
+    IntentOutcomeRecord,
+    get_logger,
+    get_tracer,
+    log_intent_outcome,
+    sanitize_span_attributes,
+)
 from daily_log_reporter.parser import (
     PeriodSlice,
     format_historical_context,
     format_period_dossier,
+)
+from daily_log_reporter.pii import DEFAULT_REDACTOR, PIIRedactor
+from daily_log_reporter.plugins import DailyLogGovernancePlugin
+from daily_log_reporter.routing import (
+    DEFAULT_ANALYSIS_MODEL,
+    ModelRoutingPolicy,
+    build_generate_config,
+    select_routing_for_period,
 )
 from daily_log_reporter.schemas import (
     ExecutiveSynthesisOutput,
@@ -48,7 +65,7 @@ from daily_log_reporter.schemas import (
     WorkstreamHighlight,
 )
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = DEFAULT_ANALYSIS_MODEL
 APP_NAME = "daily_log_reporter"
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -63,17 +80,33 @@ def ensure_gemini_env() -> None:
         os.environ["GEMINI_API_KEY"] = google_key
 
 
-def build_adk_reporting_pipeline(model: str = DEFAULT_MODEL) -> SequentialAgent:
-    """Construct the Google ADK multi-agent pipeline for a reporting period."""
-    low_temp = types.GenerateContentConfig(temperature=0.2)
+def build_adk_reporting_pipeline(
+    model: Optional[str] = None,
+    routing: Optional[ModelRoutingPolicy] = None,
+) -> SequentialAgent:
+    """Construct the Google ADK multi-agent pipeline with strategic per-role model routing."""
+    policy = routing.model_copy(deep=True) if routing else ModelRoutingPolicy()
+    if model and routing is None:
+        policy.analysis_model = model
+        policy.synthesis_model = model
+
+    fast_cfg = build_generate_config(temperature=policy.temperature)
+    analysis_cfg = build_generate_config(
+        temperature=policy.temperature,
+        thinking_level=policy.analysis_thinking_level,
+    )
+    synthesis_cfg = build_generate_config(
+        temperature=policy.temperature,
+        thinking_level=policy.synthesis_thinking_level,
+    )
 
     work_summary_agent = LlmAgent(
         name="WorkSummaryAgent",
-        model=model,
+        model=policy.fast_model,
         description="Synthesizes completed tasks, unlogged scratchpad wins, workstream progress, and pipeline drift.",
         instruction=(
             "You are an executive chief-of-staff analyst reviewing a structured Daily-Log dossier.\n"
-            "Your job is to produce an accurate, grounded summary of completed work, workstream momentum, "
+            "Produce an accurate, grounded summary of completed work, workstream momentum, "
             "unlogged accomplishments hidden in Progress & Scratchpad notes, and Active Projects Pipeline drift.\n\n"
             "STRICT RULES:\n"
             "- Ground every statement in the provided log dossier; never invent tasks, people, or dates.\n"
@@ -83,16 +116,17 @@ def build_adk_reporting_pipeline(model: str = DEFAULT_MODEL) -> SequentialAgent:
             "already-completed next steps, or workstreams receiving heavy effort not reflected in the pipeline.\n"
             "- Keep prose crisp, scannable, and executive-ready.\n\n"
             "TARGET PERIOD DOSSIER:\n{period_dossier}\n\n"
-            "RECENT HISTORICAL CONTEXT:\n{historical_context}"
+            "RECENT HISTORICAL CONTEXT:\n{historical_context}\n\n"
+            "CONSOLIDATED LONG-TERM MEMORY:\n{long_term_memory}"
         ),
         output_schema=WorkSummaryOutput,
         output_key="work_summary",
-        generate_content_config=low_temp,
+        generate_content_config=fast_cfg,
     )
 
     pattern_agent = LlmAgent(
         name="PatternAndImprovementAgent",
-        model=model,
+        model=policy.analysis_model,
         description="Detects repeated tasks, chronic rollover toil, workflow friction, and automation opportunities.",
         instruction=(
             "You are an operations & developer-productivity specialist auditing a work log for repeatable toil "
@@ -107,19 +141,21 @@ def build_adk_reporting_pipeline(model: str = DEFAULT_MODEL) -> SequentialAgent:
             "STRICT RULES:\n"
             "- Cite exact ISO dates (YYYY-MM-DD) from the logs in evidence_dates.\n"
             "- Propose concrete, practical improvements (specific script, AI agent, template, checklist, time-block, "
-            "or task decomposition) rather than generic advice like 'manage time better'.\n"
-            "- Use both the target period dossier and historical context to spot cross-week repetition.\n\n"
+            "or task decomposition) rather than generic advice.\n"
+            "- Use the target period dossier, historical context, and consolidated long-term memory to spot "
+            "cross-week and cross-month repetition.\n\n"
             "TARGET PERIOD DOSSIER:\n{period_dossier}\n\n"
-            "RECENT HISTORICAL CONTEXT:\n{historical_context}"
+            "RECENT HISTORICAL CONTEXT:\n{historical_context}\n\n"
+            "CONSOLIDATED LONG-TERM MEMORY:\n{long_term_memory}"
         ),
         output_schema=PatternInsightsOutput,
         output_key="pattern_insights",
-        generate_content_config=low_temp,
+        generate_content_config=analysis_cfg,
     )
 
     opportunities_agent = LlmAgent(
         name="MissedOpportunitiesAgent",
-        model=model,
+        model=policy.analysis_model,
         description="Forensically audits scratchpad notes, blockers, and pipeline to catch missed opportunities and dropped threads.",
         instruction=(
             "You are a sharp strategic advisor performing a forensic audit of daily work logs to catch "
@@ -139,11 +175,12 @@ def build_adk_reporting_pipeline(model: str = DEFAULT_MODEL) -> SequentialAgent:
             "- Phrase recommended_action as a crisp, immediate next step ready to paste into Daily-Log.\n"
             "- Prioritize quality over quantity (typically 3-8 high-signal opportunities, ordered highest severity first).\n\n"
             "TARGET PERIOD DOSSIER:\n{period_dossier}\n\n"
-            "RECENT HISTORICAL CONTEXT:\n{historical_context}"
+            "RECENT HISTORICAL CONTEXT:\n{historical_context}\n\n"
+            "CONSOLIDATED LONG-TERM MEMORY:\n{long_term_memory}"
         ),
         output_schema=MissedOpportunitiesOutput,
         output_key="missed_opportunities",
-        generate_content_config=low_temp,
+        generate_content_config=analysis_cfg,
     )
 
     parallel_squad = ParallelAgent(
@@ -154,7 +191,7 @@ def build_adk_reporting_pipeline(model: str = DEFAULT_MODEL) -> SequentialAgent:
 
     synthesizer_agent = LlmAgent(
         name="ExecutiveSynthesizerAgent",
-        model=model,
+        model=policy.synthesis_model,
         description="Synthesizes specialist agent analyses into a headline, transparent health score, priority actions, and standup points.",
         instruction=(
             "You are a senior executive coach synthesizing three specialist agent reports into a cohesive "
@@ -163,6 +200,7 @@ def build_adk_reporting_pipeline(model: str = DEFAULT_MODEL) -> SequentialAgent:
             "--- WORK SUMMARY ---\n{work_summary}\n\n"
             "--- PATTERN & IMPROVEMENT INSIGHTS ---\n{pattern_insights}\n\n"
             "--- MISSED OPPORTUNITIES ---\n{missed_opportunities}\n\n"
+            "--- CONSOLIDATED LONG-TERM MEMORY ---\n{long_term_memory}\n\n"
             "--- PERIOD METRICS & DOSSIER ---\n{period_dossier}\n\n"
             "REQUIREMENTS:\n"
             "1. headline: Write a sharp, editorial 8-14 word headline capturing the real story of the period.\n"
@@ -174,7 +212,7 @@ def build_adk_reporting_pipeline(model: str = DEFAULT_MODEL) -> SequentialAgent:
         ),
         output_schema=ExecutiveSynthesisOutput,
         output_key="executive_synthesis",
-        generate_content_config=low_temp,
+        generate_content_config=synthesis_cfg,
     )
 
     return SequentialAgent(
@@ -182,6 +220,49 @@ def build_adk_reporting_pipeline(model: str = DEFAULT_MODEL) -> SequentialAgent:
         description="End-to-end Google ADK multi-agent pipeline for Weekly and Monthly Daily-Log intelligence.",
         sub_agents=[parallel_squad, synthesizer_agent],
     )
+
+
+def build_adk_reporting_app(
+    *,
+    routing: Optional[ModelRoutingPolicy] = None,
+    governance_plugin: Optional[DailyLogGovernancePlugin] = None,
+    enable_compaction: bool = True,
+    enable_context_cache: bool = True,
+) -> Tuple[App, DailyLogGovernancePlugin]:
+    """Wrap the multi-agent pipeline in a full ADK App with plugins, compaction, caching & resumability."""
+    policy = routing or ModelRoutingPolicy()
+    pipeline = build_adk_reporting_pipeline(routing=policy)
+    plugin = governance_plugin or DailyLogGovernancePlugin()
+
+    compaction_cfg = (
+        EventsCompactionConfig(
+            compaction_interval=4,
+            overlap_size=1,
+            summarizer=LlmEventSummarizer(llm=Gemini(model=policy.compaction_model)),
+        )
+        if enable_compaction
+        else None
+    )
+
+    cache_cfg = (
+        ContextCacheConfig(
+            min_tokens=2048,
+            ttl_seconds=1800,
+            cache_intervals=10,
+        )
+        if enable_context_cache
+        else None
+    )
+
+    app = App(
+        name=APP_NAME,
+        root_agent=pipeline,
+        plugins=[plugin],
+        events_compaction_config=compaction_cfg,
+        context_cache_config=cache_cfg,
+        resumability_config=ResumabilityConfig(is_resumable=True),
+    )
+    return app, plugin
 
 
 def _coerce_model(raw: Any, model_cls: Type[TModel], key_name: str) -> TModel:
@@ -202,9 +283,15 @@ def _coerce_model(raw: Any, model_cls: Type[TModel], key_name: str) -> TModel:
 
 async def run_adk_analysis_async(
     period_slice: PeriodSlice,
-    model: str = DEFAULT_MODEL,
-) -> PeriodReport:
-    """Execute the live Google ADK multi-agent pipeline for a single reporting period."""
+    *,
+    routing: Optional[ModelRoutingPolicy] = None,
+    session_db_path: Optional[Path] = None,
+    memory_db_path: Optional[Path] = None,
+    redactor: PIIRedactor = DEFAULT_REDACTOR,
+) -> Tuple[PeriodReport, DailyLogGovernancePlugin]:
+    """Execute the live Google ADK App with persistent sessions, memory recall,
+    guardrails, OTEL tracing, and async background memory consolidation.
+    """
     ensure_gemini_env()
     if not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")):
         raise RuntimeError(
@@ -212,86 +299,156 @@ async def run_adk_analysis_async(
             "Set it in the environment or pass --mock-llm for deterministic offline generation."
         )
 
-    # Short-circuit cleanly if no daily log entries exist in this window
+    effective_routing = select_routing_for_period(period_slice, base_policy=routing)
+    plugin = DailyLogGovernancePlugin(redactor=redactor)
+
     if not period_slice.entries:
-        return build_deterministic_report(period_slice, model_label=f"{model} (empty-period)")
+        empty_report = build_deterministic_report(
+            period_slice, model_label=f"{effective_routing.describe()} (empty-period)"
+        )
+        return empty_report, plugin
 
-    dossier = format_period_dossier(period_slice)
-    history = format_historical_context(period_slice)
+    tracer = get_tracer("daily-log-reporter.pipeline")
+    log = get_logger("pipeline")
+    started_at = time.perf_counter()
 
-    pipeline = build_adk_reporting_pipeline(model=model)
-    session_service = InMemorySessionService()
+    dossier = redactor.redact_text(format_period_dossier(period_slice)).text
+    history = redactor.redact_text(format_historical_context(period_slice)).text
+
+    session_service = create_persistent_session_service(db_path=session_db_path)
+    memory_service = SqliteMemoryService(db_path=memory_db_path, redactor=redactor)
+    consolidator = BackgroundMemoryConsolidator(memory_service)
+
     user_id = "daily_log_owner"
     session_id = f"report_{period_slice.spec.period_id}_{uuid.uuid4().hex[:8]}"
 
-    await session_service.create_session(
-        app_name=APP_NAME,
-        user_id=user_id,
-        session_id=session_id,
-        state={
-            "period_dossier": dossier,
-            "historical_context": history,
-        },
-    )
-
-    runner = Runner(
-        agent=pipeline,
-        app_name=APP_NAME,
-        session_service=session_service,
-    )
-
-    trigger_msg = types.Content(
-        role="user",
-        parts=[
-            types.Part(
-                text=(
-                    f"Analyze the {period_slice.spec.period_type} Daily-Log dossier for "
-                    f"{period_slice.spec.label} ({period_slice.spec.period_id}) and produce all structured outputs."
-                )
-            )
-        ],
-    )
-
-    async for _event in runner.run_async(
-        user_id=user_id,
-        session_id=session_id,
-        new_message=trigger_msg,
+    with tracer.start_as_current_span(
+        "period.analyze_adk",
+        attributes=sanitize_span_attributes(
+            {
+                "period.id": period_slice.spec.period_id,
+                "period.type": period_slice.spec.period_type,
+                "routing.fast_model": effective_routing.fast_model,
+                "routing.analysis_model": effective_routing.analysis_model,
+                "routing.synthesis_model": effective_routing.synthesis_model,
+            },
+            redactor=redactor,
+        ),
     ):
-        pass
+        try:
+            long_term_memory = await recall_long_term_memory_context(
+                memory_service,
+                app_name=APP_NAME,
+                user_id=user_id,
+                query=f"{period_slice.spec.period_type} {' '.join(w.workstream for w in period_slice.metrics.workstream_breakdown)}",
+            )
 
-    final_session = await session_service.get_session(
-        app_name=APP_NAME,
-        user_id=user_id,
-        session_id=session_id,
-    )
-    if final_session is None:
-        raise RuntimeError("ADK session disappeared unexpectedly after pipeline execution.")
+            app, plugin = build_adk_reporting_app(
+                routing=effective_routing,
+                governance_plugin=plugin,
+            )
 
-    state = final_session.state
-    work_summary = _coerce_model(state.get("work_summary"), WorkSummaryOutput, "work_summary")
-    pattern_insights = _coerce_model(state.get("pattern_insights"), PatternInsightsOutput, "pattern_insights")
-    missed_opps = _coerce_model(state.get("missed_opportunities"), MissedOpportunitiesOutput, "missed_opportunities")
-    synthesis = _coerce_model(state.get("executive_synthesis"), ExecutiveSynthesisOutput, "executive_synthesis")
+            await session_service.create_session(
+                app_name=APP_NAME,
+                user_id=user_id,
+                session_id=session_id,
+                state={
+                    "period_dossier": dossier,
+                    "historical_context": history,
+                    "long_term_memory": long_term_memory,
+                },
+            )
 
-    return PeriodReport(
-        period_id=period_slice.spec.period_id,
-        period_type=period_slice.spec.period_type,
-        label=period_slice.spec.label,
-        start_date=period_slice.spec.start_date.isoformat(),
-        end_date=period_slice.spec.end_date.isoformat(),
-        generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        model_used=model,
-        agent_framework="Google ADK",
-        metrics=period_slice.metrics,
-        completed_tasks=period_slice.completed_tasks,
-        open_tasks=period_slice.open_tasks,
-        pipeline=period_slice.pipeline,
-        daily_entries=period_slice.entries,
-        work_summary=work_summary,
-        pattern_insights=pattern_insights,
-        missed_opportunities=missed_opps,
-        executive_synthesis=synthesis,
-    )
+            runner = Runner(
+                app=app,
+                session_service=session_service,
+                memory_service=memory_service,
+            )
+
+            trigger_msg = types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        text=(
+                            f"Analyze the {period_slice.spec.period_type} Daily-Log dossier for "
+                            f"{period_slice.spec.label} ({period_slice.spec.period_id}) and produce all structured outputs."
+                        )
+                    )
+                ],
+            )
+
+            async for _event in runner.run_async(
+                user_id=user_id,
+                session_id=session_id,
+                new_message=trigger_msg,
+            ):
+                pass
+
+            final_session = await session_service.get_session(
+                app_name=APP_NAME,
+                user_id=user_id,
+                session_id=session_id,
+            )
+            if final_session is None:
+                raise RuntimeError("Persistent ADK session could not be reloaded after pipeline execution.")
+
+            state = final_session.state
+            work_summary = _coerce_model(state.get("work_summary"), WorkSummaryOutput, "work_summary")
+            pattern_insights = _coerce_model(state.get("pattern_insights"), PatternInsightsOutput, "pattern_insights")
+            missed_opps = _coerce_model(state.get("missed_opportunities"), MissedOpportunitiesOutput, "missed_opportunities")
+            synthesis = _coerce_model(state.get("executive_synthesis"), ExecutiveSynthesisOutput, "executive_synthesis")
+
+            report = PeriodReport(
+                period_id=period_slice.spec.period_id,
+                period_type=period_slice.spec.period_type,
+                label=period_slice.spec.label,
+                start_date=period_slice.spec.start_date.isoformat(),
+                end_date=period_slice.spec.end_date.isoformat(),
+                generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                model_used=effective_routing.describe(),
+                agent_framework="Google ADK (App + Persistent DB + Memory + Guardrails)",
+                metrics=period_slice.metrics,
+                completed_tasks=period_slice.completed_tasks,
+                open_tasks=period_slice.open_tasks,
+                pipeline=period_slice.pipeline,
+                daily_entries=period_slice.entries,
+                work_summary=work_summary,
+                pattern_insights=pattern_insights,
+                missed_opportunities=missed_opps,
+                executive_synthesis=synthesis,
+            )
+
+            # Schedule non-blocking background memory consolidation, then flush cleanly before closing DB
+            consolidator.schedule_consolidation(
+                app_name=APP_NAME,
+                user_id=user_id,
+                report=report,
+                session=final_session,
+            )
+            await consolidator.drain()
+
+            latency_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+            log_intent_outcome(
+                IntentOutcomeRecord(
+                    actor="DailyLogReportingPipeline",
+                    actor_type="pipeline",
+                    intent=f"Generate multi-agent {period_slice.spec.period_type} report for {period_slice.spec.period_id}",
+                    outcome=(
+                        f"Completed with health={report.executive_synthesis.health_score.overall}/100, "
+                        f"{len(report.pattern_insights.repeated_tasks)} pattern(s), "
+                        f"{len(report.missed_opportunities.opportunities)} opportunity(s)."
+                    ),
+                    status="succeeded",
+                    latency_ms=latency_ms,
+                    model=effective_routing.describe(),
+                    redactions_count=plugin.total_redactions,
+                    metadata={"period_id": period_slice.spec.period_id, "guardrail_blocks": plugin.guardrail_blocks},
+                ),
+                logger=log,
+            )
+            return report, plugin
+        finally:
+            await session_service.close()
 
 
 def _slugify(text: str) -> str:
@@ -348,7 +505,6 @@ def build_deterministic_report(
             ),
         )
 
-    # Group completed & open tasks by workstream
     comp_by_ws = defaultdict(list)
     open_by_ws = defaultdict(list)
     for t in period_slice.completed_tasks:
@@ -385,7 +541,6 @@ def build_deterministic_report(
             )
         )
 
-    # Detect pipeline drift (> 5 days since update)
     drift_items: List[PipelineDriftItem] = []
     for p in period_slice.pipeline:
         if p.days_since_update is not None and p.days_since_update >= 4:
@@ -397,7 +552,6 @@ def build_deterministic_report(
                 )
             )
 
-    # Detect repeated tasks & chronic rollovers
     repeated: List[RepeatedTaskInsight] = []
     for t in period_slice.open_tasks:
         if t.rollover_days >= 3:
@@ -419,12 +573,12 @@ def build_deterministic_report(
                 )
             )
 
-    # Detect recurring scratchpad themes (e.g., inbox, slide, deck, MBR, meeting)
     theme_keywords = {
         "Inbox Cleanup & Triage": ("inbox", "batching"),
         "Slide Deck & Presentation Prep": ("slide", "template"),
         "MBR & Governance Reporting": ("mbr", "automation"),
         "Newsletter Drafting & Distribution": ("newsletter", "template"),
+        "FinOps Billing Reconciliation": ("finops", "automation"),
     }
     for label, (kw, imp_type) in theme_keywords.items():
         matched_dates = sorted(
@@ -450,18 +604,17 @@ def build_deterministic_report(
                 )
             )
 
-    # Detect missed opportunities from scratchpad clues, questions, and stale commitments
     opportunities: List[MissedOpportunity] = []
     clue_patterns = [
-        (r"\b(create agent|automate|reverse engineer|\?)\b", "untracked_idea", "medium"),
-        (r"\b(collaborate|partner|opportunities|need .* approval|awaiting)\b", "dropped_followup", "high"),
+        (r"\b(create agent|build a small adk agent|automate|reverse engineer|\?)\b", "untracked_idea", "medium"),
+        (r"\b(collaborate|co-hosting|partner|opportunities|need .* sign-off|need .* approval|awaiting)\b", "dropped_followup", "high"),
         (r"\b(going forward|reference|template)\b", "strategic_opening", "medium"),
     ]
     seen_slugs = set()
     for entry in sorted(period_slice.entries, key=lambda e: e.date, reverse=True):
         candidates = [(sp.text, entry.date) for sp in entry.scratchpad] + [(b, entry.date) for b in entry.blockers]
         for text, dt in candidates:
-            first_line = text.splitlines()[0].strip()
+            first_line = DEFAULT_REDACTOR.redact_text(text.splitlines()[0].strip()).text
             for pat, cat, sev in clue_patterns:
                 if re.search(pat, first_line, re.IGNORECASE):
                     slug = _slugify(f"{dt}-{first_line[:35]}")
@@ -502,12 +655,10 @@ def build_deterministic_report(
                     )
                 )
 
-    # Sort opportunities by severity
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     opportunities.sort(key=lambda o: (sev_rank[o.severity], o.evidence_date))
     opportunities = opportunities[:8]
 
-    # Compute transparent deterministic health scores
     exec_score = min(100, int(round(m.completion_rate_pct)))
     focus_days = sum(1 for e in period_slice.entries if e.focus.strip())
     focus_score = int(round((focus_days / max(len(period_slice.entries), 1)) * 100))
@@ -517,7 +668,6 @@ def build_deterministic_report(
     follow_score = max(30, 100 - follow_penalty)
     overall = int(round(exec_score * 0.35 + focus_score * 0.2 + hygiene_score * 0.25 + follow_score * 0.2))
 
-    # Top priority actions
     priority_actions: List[NextPeriodAction] = []
     for idx, opp in enumerate(opportunities[:3]):
         priority_actions.append(
@@ -611,12 +761,88 @@ def build_deterministic_report(
     )
 
 
+async def _run_mock_with_memory_async(
+    period_slice: PeriodSlice,
+    memory_db_path: Optional[Path] = None,
+) -> PeriodReport:
+    tracer = get_tracer("daily-log-reporter.pipeline")
+    log = get_logger("pipeline")
+    start = time.perf_counter()
+    with tracer.start_as_current_span(
+        "period.analyze_deterministic",
+        attributes=sanitize_span_attributes(
+            {"period.id": period_slice.spec.period_id, "period.type": period_slice.spec.period_type}
+        ),
+    ):
+        report = build_deterministic_report(period_slice)
+        if period_slice.entries and memory_db_path is not None:
+            memory_service = SqliteMemoryService(db_path=memory_db_path)
+            consolidator = BackgroundMemoryConsolidator(memory_service)
+            consolidator.schedule_consolidation(
+                app_name=APP_NAME,
+                user_id="daily_log_owner",
+                report=report,
+            )
+            await consolidator.drain()
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        log_intent_outcome(
+            IntentOutcomeRecord(
+                actor="DailyLogReportingPipeline",
+                actor_type="pipeline",
+                intent=f"Generate deterministic offline {period_slice.spec.period_type} report for {period_slice.spec.period_id}",
+                outcome=f"Completed offline report with health={report.executive_synthesis.health_score.overall}/100.",
+                status="succeeded",
+                latency_ms=latency_ms,
+                model="deterministic-offline",
+                metadata={"period_id": period_slice.spec.period_id},
+            ),
+            logger=log,
+        )
+        return report
+
+
+async def analyze_period_async(
+    period_slice: PeriodSlice,
+    model: Optional[str] = None,
+    routing: Optional[ModelRoutingPolicy] = None,
+    mock_llm: bool = False,
+    session_db_path: Optional[Path] = None,
+    memory_db_path: Optional[Path] = None,
+) -> PeriodReport:
+    """Async entry point for running either the Google ADK App or deterministic offline mode."""
+    if mock_llm:
+        return await _run_mock_with_memory_async(period_slice, memory_db_path=memory_db_path)
+
+    effective_policy = routing or ModelRoutingPolicy()
+    if model and routing is None:
+        effective_policy = effective_policy.model_copy(
+            update={"analysis_model": model, "synthesis_model": model}
+        )
+    report, _ = await run_adk_analysis_async(
+        period_slice,
+        routing=effective_policy,
+        session_db_path=session_db_path,
+        memory_db_path=memory_db_path,
+    )
+    return report
+
+
 def analyze_period(
     period_slice: PeriodSlice,
-    model: str = DEFAULT_MODEL,
+    model: Optional[str] = None,
+    routing: Optional[ModelRoutingPolicy] = None,
     mock_llm: bool = False,
+    session_db_path: Optional[Path] = None,
+    memory_db_path: Optional[Path] = None,
 ) -> PeriodReport:
-    """Synchronous entry point for running either the Google ADK pipeline or offline mock mode."""
-    if mock_llm:
-        return build_deterministic_report(period_slice)
-    return asyncio.run(run_adk_analysis_async(period_slice, model=model))
+    """Synchronous entry point for running either the Google ADK App or deterministic offline mode."""
+    return asyncio.run(
+        analyze_period_async(
+            period_slice,
+            model=model,
+            routing=routing,
+            mock_llm=mock_llm,
+            session_db_path=session_db_path,
+            memory_db_path=memory_db_path,
+        )
+    )

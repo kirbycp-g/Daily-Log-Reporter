@@ -12,7 +12,10 @@ import httpx
 
 from daily_log_reporter.crypto import decrypt_json_payload, encrypt_json_payload
 from daily_log_reporter.markdown_export import export_markdown_reports
+from daily_log_reporter.observability import get_logger
 from daily_log_reporter.schemas import PeriodIndexEntry, PeriodReport, ReportsBundle
+
+_log = get_logger("builder")
 
 
 def empty_bundle(source_repo: str = "Daily-Log") -> ReportsBundle:
@@ -49,10 +52,19 @@ def load_existing_encrypted_bundle(
                 elif resp.status_code == 404:
                     return empty_bundle(source_repo=source_repo)
                 else:
-                    print(f"[warn] Could not fetch existing archive ({resp.status_code}); starting fresh.")
+                    _log.warning(
+                        "Remote encrypted archive unavailable; starting fresh.",
+                        extra={
+                            "event": "archive_fetch_skipped",
+                            "details": {"status_code": resp.status_code},
+                        },
+                    )
                     return empty_bundle(source_repo=source_repo)
         except Exception as exc:
-            print(f"[warn] Skipping remote archive fetch ({exc}); starting fresh.")
+            _log.warning(
+                "Skipping remote archive fetch due to transport error; starting fresh.",
+                extra={"event": "archive_fetch_error", "details": {"error": str(exc)}},
+            )
             return empty_bundle(source_repo=source_repo)
 
     if not envelope:

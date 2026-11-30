@@ -14,10 +14,30 @@ on:
         required: false
         default: ""
       model:
-        description: "Gemini model for Google ADK agents."
+        description: "Primary Gemini model for analytical specialists (default: gemini-3.8-flash)."
         type: string
         required: false
-        default: "gemini-2.5-flash"
+        default: "gemini-3.8-flash"
+      fast_model:
+        description: "Fast/economical Gemini tier for summary extraction & ADK compaction."
+        type: string
+        required: false
+        default: "gemini-3.5-flash-lite"
+      synthesis_model:
+        description: "Executive reasoning Gemini tier for synthesis & health scoring."
+        type: string
+        required: false
+        default: "gemini-3.8-flash"
+      approval_policy:
+        description: "Human-in-the-Loop review policy: auto or strict."
+        type: string
+        required: false
+        default: "auto"
+      approve_hitl:
+        description: "Explicitly pre-approve HITL triggers when approval_policy=strict."
+        type: boolean
+        required: false
+        default: false
       force_regenerate:
         description: "Regenerate closed historical periods already in archive."
         type: boolean
@@ -111,7 +131,11 @@ jobs:
           LOG_DIR: ${{ inputs.log_dir }}
           REPORT_MODE: ${{ inputs.report_mode }}
           TARGET_DATE: ${{ inputs.target_date }}
-          GEMINI_MODEL: ${{ inputs.model }}
+          FAST_MODEL: ${{ inputs.fast_model }}
+          ANALYSIS_MODEL: ${{ inputs.model }}
+          SYNTHESIS_MODEL: ${{ inputs.synthesis_model }}
+          APPROVAL_POLICY: ${{ inputs.approval_policy }}
+          APPROVE_HITL: ${{ inputs.approve_hitl }}
           FORCE_REGEN: ${{ inputs.force_regenerate }}
           MARKDOWN_DIR: ${{ inputs.markdown_dir }}
           ARCHIVE_PATH: ${{ inputs.archive_path }}
@@ -120,7 +144,14 @@ jobs:
             generate
             --log-repo "$LOG_DIR"
             --mode "$REPORT_MODE"
-            --model "$GEMINI_MODEL"
+            --fast-model "$FAST_MODEL"
+            --analysis-model "$ANALYSIS_MODEL"
+            --synthesis-model "$SYNTHESIS_MODEL"
+            --approval-policy "$APPROVAL_POLICY"
+            --session-db _adk_runtime/sessions.db
+            --memory-db _adk_runtime/memory.db
+            --trace-file _adk_runtime/traces.jsonl
+            --hitl-queue _adk_runtime/hitl_review_queue.json
             --site-dir ./_reporter_engine/site
             --output-dir _site_dist
           )
@@ -136,8 +167,33 @@ jobs:
           if [ "$FORCE_REGEN" = "true" ]; then
             ARGS+=(--force)
           fi
+          if [ "$APPROVE_HITL" = "true" ]; then
+            ARGS+=(--approve-hitl)
+          fi
 
           daily-log-reporter "${ARGS[@]}"
+
+      - name: Publish HITL & Observability Step Summary
+        if: always() && hashFiles('_adk_runtime/hitl_review_queue.json') != ''
+        run: |
+          python -c "
+          import json, os
+          q = json.load(open('_adk_runtime/hitl_review_queue.json', encoding='utf-8'))
+          lines = [
+              '## Daily-Log Reporter — HITL & Observability Summary',
+              f\"- **Policy:** \`{q['policy']}\` | **Approved:** \`{q['approved']}\` | **Triggers:** \`{len(q.get('triggers', []))}\`\",
+              f\"- **Decision:** {q['reason']}\",
+          ]
+          if q.get('triggers'):
+              lines.append('')
+              lines.append('### Items Flagged for Human Attention')
+              for t in q['triggers'][:10]:
+                  lines.append(f\"- **[{t['period_id']}]** (\`{t['trigger_type']}\`) {t['summary']}\")
+          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary_path:
+              with open(summary_path, 'a', encoding='utf-8') as fh:
+                  fh.write('\n'.join(lines) + '\n')
+          "
 
       - name: Security check — verify zero plaintext leakage in _site_dist/
         run: |
@@ -160,9 +216,9 @@ jobs:
           print('Verified AES-256-GCM envelope in _site_dist/data/reports.enc.json')
           "
 
-      - name: Remove temporary engine checkout
+      - name: Remove temporary engine & runtime directories
         if: always()
-        run: rm -rf _reporter_engine
+        run: rm -rf _reporter_engine _adk_runtime
 
       - name: Commit generated Markdown reports & encrypted archive back to Daily-Log
         if: ${{ inputs.commit_reports }}
