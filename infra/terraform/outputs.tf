@@ -5,7 +5,7 @@ output "github_pages_environment" {
 
 output "configured_model_tiers" {
   description = "Strategic Gemini model routing tiers provisioned as Actions Variables."
-  value       = {
+  value = {
     fast      = var.gemini_fast_model
     analysis  = var.gemini_analysis_model
     synthesis = var.gemini_synthesis_model
