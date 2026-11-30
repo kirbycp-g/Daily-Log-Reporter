@@ -140,9 +140,30 @@ jobs:
     report_passphrase: ${{ secrets.REPORT_PASSPHRASE }}
 ```
 
+### Required Secrets & GitHub Pages Setup (in your `Daily-Log` repo)
+
+Go to **`Daily-Log` → Settings → Secrets and variables → Actions** and add:
+
+| Secret | Purpose |
+| :--- | :--- |
+| `GEMINI_API_KEY` | Google AI Studio / Gemini API key used by the Google ADK agents. |
+| `REPORT_PASSPHRASE` | Strong passphrase used to AES-256-GCM encrypt the published GitHub Pages dashboard (`data/reports.enc.json`). |
+
+Then enable GitHub Pages in **`Daily-Log` → Settings → Pages → Source: GitHub Actions** *(note: GitHub Pages on private repositories requires GitHub Pro, Team, or Enterprise; on GitHub Free, run with `deploy_pages: false` to still commit Markdown reports and the encrypted archive into `summaries/reports/`)*.
+
 ### Provisioning via Terraform IaC
 
 See [`infra/terraform/README.md`](./infra/terraform/README.md) to provision GitHub Actions environments (with optional HITL deployment reviewers), model-routing variables, and optional Google Cloud Run + Secret Manager + Cloud Trace observability resources via Terraform.
+
+---
+
+## Privacy & Security Model
+
+- **Zero plaintext on GitHub Pages**: `_site_dist/` contains ONLY static frontend assets (`index.html`, `styles.css`, `app.js`, `charts.js`, `crypto.js`) and `data/reports.enc.json` encrypted with **PBKDF2-HMAC-SHA256 (310,000 iterations) + AES-256-GCM**.
+- **Automated leak guards**: Both `builder.py` and the reusable workflow fail the build if any plaintext `reports.json` or `.md` file appears inside `_site_dist/`.
+- **Active PII & secret redaction**: `DailyLogGovernancePlugin` and `PIIRedactingLogFilter` scrub API keys, tokens, private keys, SSNs, Luhn-verified credit cards, emails, and phone numbers across prompts, LLM responses, JSON logs, and OpenTelemetry spans.
+- **Browser-only decryption**: Passphrases are never sent over the network; decryption runs locally in-browser via native `window.crypto.subtle`, with a one-click **Lock** button.
+- **Private Markdown stays private**: Human-readable `.md` reports are committed only to `summaries/reports/` inside your private `Daily-Log` repository, never uploaded to GitHub Pages.
 
 ---
 
@@ -176,4 +197,51 @@ daily-log-reporter generate \
 export GEMINI_API_KEY="your-gemini-key"
 export DAILY_LOG_DIR="./examples/sample-daily-log"
 adk web src
+```
+
+---
+
+## Repository Structure
+
+```text
+Daily-Log-Reporter/
+├── action.yml                          # Reusable Composite GitHub Action
+├── pyproject.toml                      # Python package & dependencies (google-adk, sqlalchemy, otel)
+├── .github/workflows/
+│   ├── ci.yml                          # Pytest, automated agent evals & Terraform validate
+│   └── reusable-report.yml             # Turnkey workflow_call pipeline for Daily-Log repos
+├── src/daily_log_reporter/
+│   ├── agent.py                        # ADK `root_agent` & `app` interactive entrypoints (`adk web`)
+│   ├── builder.py                      # Archive merger, encrypted site bundler & leak guard
+│   ├── cli.py                          # Structured-logging CLI (`generate`, `decrypt`)
+│   ├── crypto.py                       # PBKDF2-SHA256 + AES-256-GCM encryption
+│   ├── hitl.py                         # Batch/CI Human-in-the-Loop `ReviewGate`
+│   ├── markdown_export.py              # Weekly/Monthly Markdown & index renderer
+│   ├── memory_store.py                 # Persistent DatabaseSessionService, SqliteMemoryService & async consolidator
+│   ├── observability.py                # Structured JSON logging, OpenTelemetry spans & Intent-vs-Outcome audit
+│   ├── parser.py                       # Deterministic Daily-Log Markdown parser & lifecycle metrics
+│   ├── periods.py                      # ISO week, calendar month, auto & backfill window resolver
+│   ├── pii.py                          # Active PII & credential redaction engine
+│   ├── pipeline.py                     # Google ADK App (ParallelAgent + SequentialAgent + compaction/caching)
+│   ├── plugins.py                      # ADK `DailyLogGovernancePlugin` (guardrails, PII, OTEL, tool policy)
+│   ├── routing.py                      # Strategic multi-model routing & complexity-based thinking escalation
+│   ├── schemas.py                      # Strict Pydantic v2 structured output & report bundle contracts
+│   └── tools.py                        # Guided error-recovery ADK tools & native HITL confirmation tool
+├── site/                               # Zero-build Vanilla HTML/CSS/JS encrypted dashboard
+│   ├── index.html
+│   ├── styles.css
+│   ├── crypto.js                       # Native Web Crypto API AES-256-GCM decryptor
+│   ├── charts.js                       # Interactive SVG charts (trend, workstream, hourly, score ring)
+│   └── app.js                          # Dashboard filters, search, triage & Daily-Log task export
+├── evals/
+│   ├── daily_log_reporter.evalset.json # Google ADK EvalSet golden regression cases
+│   ├── eval_config.json                # Evaluation metric thresholds
+│   └── run_evals.py                    # Automated evaluation runner (CI + optional --live-llm)
+├── infra/terraform/                    # Terraform IaC (GitHub Pages HITL env, Actions vars/secrets, optional GCP)
+├── examples/
+│   ├── example-report.html             # Standalone double-clickable GitHub Pages preview
+│   ├── generate_examples.py            # Reproducible synthetic example generator
+│   ├── sample-daily-log/               # 100% synthetic 3-week input log
+│   └── reports/                        # Generated Weekly/Monthly example Markdown reports & JSON bundle
+└── tests/                              # Comprehensive pytest unit & integration suite
 ```
