@@ -1,0 +1,161 @@
+name: "Daily-Log Reporter (Google ADK)"
+description: "Analyze a Daily-Log repository with a Google ADK multi-agent pipeline and generate encrypted GitHub Pages + Markdown reports."
+author: "Daily-Log-Reporter"
+
+branding:
+  icon: "book-open"
+  color: "green"
+
+inputs:
+  log_dir:
+    description: "Path to the Daily-Log repository directory."
+    required: false
+    default: "."
+  report_mode:
+    description: "Reporting window mode: auto, weekly, monthly, monthly-current, monthly-previous, both, backfill_all."
+    required: false
+    default: "auto"
+  target_date:
+    description: "Optional reference date (YYYY-MM-DD, defaults to today UTC)."
+    required: false
+    default: ""
+  model:
+    description: "Gemini model for Google ADK agents."
+    required: false
+    default: "gemini-2.5-flash"
+  force_regenerate:
+    description: "Regenerate closed historical periods already cached in the archive."
+    required: false
+    default: "false"
+  archive_path:
+    description: "Durable path to read/write the encrypted reports.enc.json archive inside the consuming repo."
+    required: false
+    default: "summaries/reports/data/reports.enc.json"
+  markdown_dir:
+    description: "Optional directory inside the consuming repo for human-readable Weekly/Monthly Markdown reports (empty to skip)."
+    required: false
+    default: "summaries/reports"
+  output_dir:
+    description: "Output directory for the encrypted static GitHub Pages bundle."
+    required: false
+    default: "_site_dist"
+  existing_url:
+    description: "Optional fallback HTTPS URL of a previously published reports.enc.json."
+    required: false
+    default: ""
+  gemini_api_key:
+    description: "Gemini API key for Google ADK agents."
+    required: false
+    default: ""
+  report_passphrase:
+    description: "Passphrase for AES-256-GCM encryption of the published GitHub Pages bundle."
+    required: true
+  mock_llm:
+    description: "Use deterministic offline mode instead of calling Gemini API (for testing)."
+    required: false
+    default: "false"
+
+outputs:
+  output_dir:
+    description: "Directory containing the built encrypted static site."
+    value: ${{ inputs.output_dir }}
+  archive_path:
+    description: "Path to the updated encrypted reports.enc.json archive."
+    value: ${{ inputs.archive_path }}
+  markdown_dir:
+    description: "Directory where Markdown reports were written (if enabled)."
+    value: ${{ inputs.markdown_dir }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install Daily-Log-Reporter
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        pip install --no-cache-dir "${{ github.action_path }}"
+
+    - name: Run Google ADK Multi-Agent Report Generation
+      shell: bash
+      env:
+        GEMINI_API_KEY: ${{ inputs.gemini_api_key }}
+        REPORT_PASSPHRASE: ${{ inputs.report_passphrase }}
+        LOG_DIR: ${{ inputs.log_dir }}
+        REPORT_MODE: ${{ inputs.report_mode }}
+        TARGET_DATE: ${{ inputs.target_date }}
+        GEMINI_MODEL: ${{ inputs.model }}
+        FORCE_REGEN: ${{ inputs.force_regenerate }}
+        ARCHIVE_PATH: ${{ inputs.archive_path }}
+        MARKDOWN_DIR: ${{ inputs.markdown_dir }}
+        OUTPUT_DIR: ${{ inputs.output_dir }}
+        EXISTING_URL: ${{ inputs.existing_url }}
+        MOCK_LLM: ${{ inputs.mock_llm }}
+        ACTION_SITE_DIR: ${{ github.action_path }}/site
+      run: |
+        if [ "$MOCK_LLM" != "true" ] && [ -z "$GEMINI_API_KEY" ]; then
+          echo "::error::Missing input gemini_api_key (required unless mock_llm=true)."
+          exit 1
+        fi
+        if [ -z "$REPORT_PASSPHRASE" ]; then
+          echo "::error::Missing input report_passphrase for AES-256-GCM Pages encryption."
+          exit 1
+        fi
+
+        ARGS=(
+          generate
+          --log-repo "$LOG_DIR"
+          --mode "$REPORT_MODE"
+          --model "$GEMINI_MODEL"
+          --site-dir "$ACTION_SITE_DIR"
+          --output-dir "$OUTPUT_DIR"
+        )
+        if [ -n "$TARGET_DATE" ]; then
+          ARGS+=(--date "$TARGET_DATE")
+        fi
+        if [ -n "$ARCHIVE_PATH" ]; then
+          ARGS+=(--archive-out "$ARCHIVE_PATH")
+        fi
+        if [ -n "$MARKDOWN_DIR" ]; then
+          ARGS+=(--markdown-dir "$MARKDOWN_DIR")
+        fi
+        if [ -n "$EXISTING_URL" ]; then
+          ARGS+=(--existing-url "$EXISTING_URL")
+        fi
+        if [ "$FORCE_REGEN" = "true" ]; then
+          ARGS+=(--force)
+        fi
+        if [ "$MOCK_LLM" = "true" ]; then
+          ARGS+=(--mock-llm)
+        fi
+
+        daily-log-reporter "${ARGS[@]}"
+
+    - name: Verify zero plaintext leakage in static site output
+      shell: bash
+      env:
+        OUTPUT_DIR: ${{ inputs.output_dir }}
+      run: |
+        if [ -f "$OUTPUT_DIR/data/reports.json" ]; then
+          echo "::error::Plaintext $OUTPUT_DIR/data/reports.json must never be published!"
+          exit 1
+        fi
+        if find "$OUTPUT_DIR" -name "*.md" | grep -q .; then
+          echo "::error::Plaintext Markdown files must never be placed inside $OUTPUT_DIR!"
+          exit 1
+        fi
+        if [ ! -f "$OUTPUT_DIR/data/reports.enc.json" ]; then
+          echo "::error::Expected encrypted $OUTPUT_DIR/data/reports.enc.json is missing!"
+          exit 1
+        fi
+        python -c "
+        import json, os
+        p = os.path.join(os.environ['OUTPUT_DIR'], 'data', 'reports.enc.json')
+        d = json.load(open(p, encoding='utf-8'))
+        assert d.get('encrypted') is True and 'ciphertext' in d and 'reports' not in d
+        print('Verified AES-256-GCM envelope at', p)
+        "

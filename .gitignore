@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+
+# Checked-out private Daily-Log source & generated private/report data
+# NEVER commit raw logs or unencrypted reports to this repository.
+_daily_log_src/
+site/data/
+.local-preview/
+*.enc.json
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

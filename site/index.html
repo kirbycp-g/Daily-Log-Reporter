@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Daily-Log Reporter — Weekly &amp; Monthly Intelligence</title>
+    <meta
+      name="description"
+      content="Encrypted interactive Weekly and Monthly work intelligence dashboard powered by Google ADK."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <!-- ================================================================
+         AES-256-GCM Encrypted Vault Unlock Screen
+         ================================================================ -->
+    <main id="vault-screen" class="vault-shell hidden" aria-labelledby="vault-heading">
+      <section class="vault-card" id="vault-card">
+        <div class="vault-kicker">
+          <span aria-hidden="true">🔒</span>
+          <span>AES-256-GCM Protected Report Archive</span>
+        </div>
+        <h2 id="vault-heading" class="vault-title">Daily-Log Intelligence</h2>
+        <p class="vault-subtitle">
+          This report bundle is encrypted at build time. Enter your passphrase to decrypt and view your
+          weekly and monthly summaries locally in your browser.
+        </p>
+
+        <form id="vault-form" autocomplete="off">
+          <div class="vault-field">
+            <label for="vault-passphrase" class="vault-label">Vault Passphrase</label>
+            <div class="vault-input-wrap">
+              <input
+                id="vault-passphrase"
+                class="vault-input"
+                type="password"
+                placeholder="Enter passphrase"
+                required
+                autofocus
+              />
+              <button type="button" id="vault-toggle-vis" class="vault-toggle-vis" aria-label="Toggle passphrase visibility">
+                Show
+              </button>
+            </div>
+          </div>
+
+          <label class="vault-remember">
+            <input type="checkbox" id="vault-remember" checked />
+            <span>Keep unlocked in this browser tab (cleared when tab closes)</span>
+          </label>
+
+          <button type="submit" id="vault-submit" class="vault-submit">Unlock Reports</button>
+          <div id="vault-error" class="vault-error hidden" role="alert"></div>
+        </form>
+
+        <div class="vault-footnote">
+          <span>PBKDF2-SHA256 · Web Crypto</span>
+          <span>Zero server transmission</span>
+        </div>
+      </section>
+    </main>
+
+    <!-- ================================================================
+         Loading / Fatal Error Screen
+         ================================================================ -->
+    <main id="loading-screen" class="vault-shell">
+      <section class="vault-card">
+        <div class="vault-kicker"><span>Daily-Log Reporter</span></div>
+        <h2 class="vault-title" id="loading-title">Loading report archive…</h2>
+        <p class="vault-subtitle" id="loading-subtitle">
+          Checking for encrypted report bundle in <code>data/reports.enc.json</code>.
+        </p>
+      </section>
+    </main>
+
+    <!-- ================================================================
+         Unlocked Interactive Report Application
+         ================================================================ -->
+    <div id="app-shell" class="hidden">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand">
+            <span class="brand-mark">Daily-Log Reporter</span>
+            <span class="brand-meta" id="brand-security-badge">AES-256 Encrypted</span>
+          </div>
+
+          <div class="period-controls">
+            <div class="segmented" role="tablist" aria-label="Reporting cadence">
+              <button type="button" id="mode-weekly" class="segmented-btn is-active" role="tab" aria-selected="true">
+                Weekly
+              </button>
+              <button type="button" id="mode-monthly" class="segmented-btn" role="tab" aria-selected="false">
+                Monthly
+              </button>
+            </div>
+
+            <div class="period-nav">
+              <button type="button" id="prev-period-btn" class="icon-btn" title="Older period" aria-label="Previous period">
+                ←
+              </button>
+              <select id="period-select" class="period-select" aria-label="Select reporting period"></select>
+              <button type="button" id="next-period-btn" class="icon-btn" title="Newer period" aria-label="Next period">
+                →
+              </button>
+            </div>
+          </div>
+
+          <div class="topbar-actions">
+            <button type="button" id="copy-md-btn" class="ghost-btn" title="Copy executive Markdown report">
+              Copy MD
+            </button>
+            <button type="button" id="print-btn" class="ghost-btn" title="Print or save PDF">
+              Print
+            </button>
+            <button type="button" id="theme-toggle-btn" class="icon-btn" title="Switch light / dark theme" aria-label="Toggle color theme">
+              ◑
+            </button>
+            <button type="button" id="lock-vault-btn" class="ghost-btn hidden" title="Lock and clear passphrase">
+              Lock
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="container">
+        <!-- Editorial Hero + Health Score -->
+        <section class="hero-card" aria-labelledby="report-headline">
+          <div>
+            <div class="hero-eyebrow">
+              <span id="hero-period-id"></span>
+              <span>·</span>
+              <span id="hero-date-range"></span>
+              <span>·</span>
+              <span id="hero-model"></span>
+            </div>
+            <h1 id="report-headline" class="hero-headline"></h1>
+            <p id="report-summary" class="hero-summary"></p>
+
+            <div class="kpi-strip" id="kpi-strip"></div>
+          </div>
+
+          <aside class="health-panel" aria-label="Period health scorecard">
+            <div class="health-top">
+              <div id="health-ring-container"></div>
+              <div class="subscores" id="health-subscores"></div>
+            </div>
+            <p id="health-rationale" class="health-rationale"></p>
+          </aside>
+        </section>
+
+        <!-- Multi-Period Interactive Trend Strip -->
+        <section class="surface-card" aria-labelledby="trend-title">
+          <div class="card-header">
+            <div>
+              <h2 id="trend-title" class="card-title">Cadence &amp; Delivery Momentum</h2>
+              <p class="card-subtitle">Click any bar to jump directly to that reporting period.</p>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-dot teal"></span>Completed</span>
+              <span class="legend-item"><span class="legend-dot amber"></span>Still Open</span>
+            </div>
+          </div>
+          <div id="trend-chart-container"></div>
+        </section>
+
+        <!-- Global Workstream Filter + Instant Search -->
+        <section class="filter-toolbar" aria-label="Filter and search report">
+          <div class="ws-pills" id="workstream-pills"></div>
+          <div class="search-wrap">
+            <label for="global-search" class="sr-only">Search tasks, insights, opportunities, and logs</label>
+            <input
+              type="search"
+              id="global-search"
+              class="search-input"
+              placeholder="Filter tasks, insights, logs…"
+            />
+            <span class="search-kbd">/</span>
+          </div>
+        </section>
+
+        <!-- Primary Navigation Tabs -->
+        <nav class="section-tabs" role="tablist" aria-label="Report sections">
+          <button type="button" class="section-tab is-active" data-tab="overview" role="tab" aria-selected="true">
+            Overview &amp; Tasks <span class="tab-count" id="count-tasks">0</span>
+          </button>
+          <button type="button" class="section-tab" data-tab="insights" role="tab" aria-selected="false">
+            Repeated Tasks &amp; Insights <span class="tab-count" id="count-insights">0</span>
+          </button>
+          <button type="button" class="section-tab" data-tab="opportunities" role="tab" aria-selected="false">
+            Missed Opportunities <span class="tab-count warn" id="count-opportunities">0</span>
+          </button>
+          <button type="button" class="section-tab" data-tab="actions" role="tab" aria-selected="false">
+            Next Actions &amp; 1-on-1 <span class="tab-count" id="count-actions">0</span>
+          </button>
+          <button type="button" class="section-tab" data-tab="timeline" role="tab" aria-selected="false">
+            Daily Timeline <span class="tab-count" id="count-days">0</span>
+          </button>
+        </nav>
+
+        <!-- TAB 1: Overview & Tasks -->
+        <section id="panel-overview" class="tab-panel">
+          <div class="grid-2">
+            <article class="surface-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Workstream Distribution</h2>
+                  <p class="card-subtitle">Click a workstream bar to filter the entire report.</p>
+                </div>
+              </div>
+              <div id="ws-chart-container" class="ws-bars"></div>
+              <div class="chart-legend">
+                <span class="legend-item"><span class="legend-dot teal"></span>Completed</span>
+                <span class="legend-item"><span class="legend-dot cobalt"></span>Open (&lt;3d)</span>
+                <span class="legend-item"><span class="legend-dot amber"></span>Aging (3+d)</span>
+              </div>
+            </article>
+
+            <article class="surface-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Daily Scratchpad Rhythm</h2>
+                  <p class="card-subtitle">Timestamped work log entries by hour of day.</p>
+                </div>
+              </div>
+              <div id="hourly-chart-container"></div>
+            </article>
+          </div>
+
+          <article class="surface-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Task Explorer</h2>
+                <p class="card-subtitle">Completed deliveries, open work items, and aging rollover flags.</p>
+              </div>
+              <div class="sub-filter-bar" id="task-filter-bar" style="margin-bottom:0">
+                <button type="button" class="mini-chip is-active" data-task-view="all">All</button>
+                <button type="button" class="mini-chip" data-task-view="completed">Completed</button>
+                <button type="button" class="mini-chip" data-task-view="open">Still Open</button>
+                <button type="button" class="mini-chip" data-task-view="stale">Aging 3+ Days</button>
+              </div>
+            </div>
+            <ul id="task-explorer-list" class="task-list"></ul>
+          </article>
+
+          <article class="surface-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Workstream Momentum &amp; Unlogged Wins</h2>
+                <p class="card-subtitle">Synthesized from both checkboxes and Progress &amp; Scratchpad entries.</p>
+              </div>
+            </div>
+            <div id="workstream-highlights-grid" class="ws-cards-grid"></div>
+          </article>
+
+          <article class="surface-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Active Projects Pipeline &amp; Hygiene Audit</h2>
+                <p class="card-subtitle">Cross-checked against actual daily logs to detect stale rows.</p>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Workstream</th>
+                    <th>Current Focus</th>
+                    <th>Next Step / Blocker</th>
+                    <th>Status</th>
+                    <th>Last Updated</th>
+                  </tr>
+                </thead>
+                <tbody id="pipeline-tbody"></tbody>
+              </table>
+            </div>
+            <div id="pipeline-drift-container"></div>
+          </article>
+        </section>
+
+        <!-- TAB 2: Repeated Tasks & Improvement Insights -->
+        <section id="panel-insights" class="tab-panel hidden">
+          <article class="surface-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Repeated Tasks &amp; Automation Candidates</h2>
+                <p class="card-subtitle">Recurring toil and chronic rollovers spotted across your work logs.</p>
+              </div>
+              <div class="sub-filter-bar" id="insight-impact-filter" style="margin-bottom:0">
+                <button type="button" class="mini-chip is-active" data-impact="ALL">All Impact</button>
+                <button type="button" class="mini-chip" data-impact="high">High</button>
+                <button type="button" class="mini-chip" data-impact="medium">Medium</button>
+                <button type="button" class="mini-chip" data-impact="low">Low</button>
+              </div>
+            </div>
+            <div id="repeated-tasks-list" class="insight-stack"></div>
+          </article>
+
+          <article class="surface-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Workflow, Focus &amp; Energy Observations</h2>
+                <p class="card-subtitle">Broader execution patterns noticed across daily logs.</p>
+              </div>
+            </div>
+            <div id="workflow-observations-list" class="insight-stack"></div>
+          </article>
+        </section>
+
+        <!-- TAB 3: Missed Opportunities Radar -->
+        <section id="panel-opportunities" class="tab-panel hidden">
+          <article class="surface-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Missed Opportunities &amp; Dropped Threads</h2>
+                <p class="card-subtitle" id="follow-through-note"></p>
+              </div>
+              <button type="button" id="copy-opps-tasks-btn" class="primary-btn">
+                Copy Open as Daily-Log Tasks
+              </button>
+            </div>
+
+            <div class="sub-filter-bar" id="opp-filter-bar">
+              <button type="button" class="mini-chip is-active" data-sev="ALL">All Severity</button>
+              <button type="button" class="mini-chip" data-sev="high">High</button>
+              <button type="button" class="mini-chip" data-sev="medium">Medium</button>
+              <button type="button" class="mini-chip" data-sev="low">Low</button>
+              <label class="triage-label" style="margin-left:auto">
+                <input type="checkbox" id="hide-triaged-toggle" />
+                <span>Hide triaged</span>
+              </label>
+            </div>
+
+            <div id="opportunities-list" class="insight-stack"></div>
+          </article>
+        </section>
+
+        <!-- TAB 4: Next Actions & 1-on-1 Prep -->
+        <section id="panel-actions" class="tab-panel hidden">
+          <div class="grid-1-2">
+            <article class="surface-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">1-on-1 &amp; Standup Talking Points</h2>
+                  <p class="card-subtitle">Ready to paste into meeting notes or Slack.</p>
+                </div>
+                <button type="button" id="copy-standup-btn" class="ghost-btn">Copy Bullets</button>
+              </div>
+              <ul id="standup-list" class="standup-list"></ul>
+            </article>
+
+            <article class="surface-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Prioritized Actions for Next Period</h2>
+                  <p class="card-subtitle">Deduplicated high-leverage next steps.</p>
+                </div>
+                <button type="button" id="copy-actions-btn" class="primary-btn">
+                  Copy as Daily-Log Tasks
+                </button>
+              </div>
+              <div id="priority-actions-list" class="insight-stack"></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- TAB 5: Daily Timeline -->
+        <section id="panel-timeline" class="tab-panel hidden">
+          <article class="surface-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Daily Log Timeline</h2>
+                <p class="card-subtitle">Chronological breakdown of Focus, Tasks, Scratchpad notes, and Blockers.</p>
+              </div>
+              <div style="display:flex;gap:0.4rem">
+                <button type="button" id="expand-all-days-btn" class="ghost-btn">Expand All</button>
+                <button type="button" id="collapse-all-days-btn" class="ghost-btn">Collapse All</button>
+              </div>
+            </div>
+            <div id="timeline-list" class="timeline-list"></div>
+          </article>
+        </section>
+
+        <footer class="app-footer">
+          <span id="footer-framework">Powered by Google ADK Multi-Agent Pipeline</span>
+          <span id="footer-generated"></span>
+        </footer>
+      </main>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

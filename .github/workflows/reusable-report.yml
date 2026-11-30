@@ -1,0 +1,220 @@
+name: Reusable Daily-Log Report Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      report_mode:
+        description: "Reporting mode: auto, weekly, monthly, monthly-current, monthly-previous, both, backfill_all."
+        type: string
+        required: false
+        default: "auto"
+      target_date:
+        description: "Optional reference date (YYYY-MM-DD, defaults to today UTC)."
+        type: string
+        required: false
+        default: ""
+      model:
+        description: "Gemini model for Google ADK agents."
+        type: string
+        required: false
+        default: "gemini-2.5-flash"
+      force_regenerate:
+        description: "Regenerate closed historical periods already in archive."
+        type: boolean
+        required: false
+        default: false
+      log_dir:
+        description: "Path to the Daily-Log root inside the caller repository."
+        type: string
+        required: false
+        default: "."
+      markdown_dir:
+        description: "Directory in the caller repo to write Markdown reports (set empty to skip Markdown export)."
+        type: string
+        required: false
+        default: "summaries/reports"
+      archive_path:
+        description: "Path in the caller repo to persist the encrypted reports.enc.json archive."
+        type: string
+        required: false
+        default: "summaries/reports/data/reports.enc.json"
+      commit_reports:
+        description: "Commit generated Markdown reports and encrypted archive back to the caller repo."
+        type: boolean
+        required: false
+        default: true
+      deploy_pages:
+        description: "Deploy the encrypted interactive dashboard to the caller repo's GitHub Pages."
+        type: boolean
+        required: false
+        default: true
+      reporter_repo:
+        description: "Repository hosting the reusable Daily-Log-Reporter engine."
+        type: string
+        required: false
+        default: "kirbycp-g/Daily-Log-Reporter"
+      reporter_ref:
+        description: "Git ref (branch, tag, or SHA) of Daily-Log-Reporter to execute."
+        type: string
+        required: false
+        default: "main"
+    secrets:
+      GEMINI_API_KEY:
+        description: "Google Gemini API key used by the Google ADK agents."
+        required: true
+      REPORT_PASSPHRASE:
+        description: "Passphrase for AES-256-GCM encryption of the GitHub Pages report bundle."
+        required: true
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "daily-log-reports-${{ github.repository }}"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Analyze Daily-Log & Generate Reports
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout caller Daily-Log repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout reusable Daily-Log-Reporter engine
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.reporter_repo }}
+          ref: ${{ inputs.reporter_ref }}
+          path: _reporter_engine
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "_reporter_engine/pyproject.toml"
+
+      - name: Install Daily-Log-Reporter & Google ADK
+        run: |
+          python -m pip install --upgrade pip
+          pip install ./_reporter_engine
+
+      - name: Run Google ADK Multi-Agent Pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REPORT_PASSPHRASE: ${{ secrets.REPORT_PASSPHRASE }}
+          LOG_DIR: ${{ inputs.log_dir }}
+          REPORT_MODE: ${{ inputs.report_mode }}
+          TARGET_DATE: ${{ inputs.target_date }}
+          GEMINI_MODEL: ${{ inputs.model }}
+          FORCE_REGEN: ${{ inputs.force_regenerate }}
+          MARKDOWN_DIR: ${{ inputs.markdown_dir }}
+          ARCHIVE_PATH: ${{ inputs.archive_path }}
+        run: |
+          ARGS=(
+            generate
+            --log-repo "$LOG_DIR"
+            --mode "$REPORT_MODE"
+            --model "$GEMINI_MODEL"
+            --site-dir ./_reporter_engine/site
+            --output-dir _site_dist
+          )
+          if [ -n "$TARGET_DATE" ]; then
+            ARGS+=(--date "$TARGET_DATE")
+          fi
+          if [ -n "$ARCHIVE_PATH" ]; then
+            ARGS+=(--archive-out "$ARCHIVE_PATH")
+          fi
+          if [ -n "$MARKDOWN_DIR" ]; then
+            ARGS+=(--markdown-dir "$MARKDOWN_DIR")
+          fi
+          if [ "$FORCE_REGEN" = "true" ]; then
+            ARGS+=(--force)
+          fi
+
+          daily-log-reporter "${ARGS[@]}"
+
+      - name: Security check — verify zero plaintext leakage in _site_dist/
+        run: |
+          if [ -f _site_dist/data/reports.json ]; then
+            echo "::error::Plaintext _site_dist/data/reports.json must never be published!"
+            exit 1
+          fi
+          if find _site_dist -name "*.md" | grep -q .; then
+            echo "::error::Plaintext Markdown files must never be placed inside _site_dist!"
+            exit 1
+          fi
+          if [ ! -f _site_dist/data/reports.enc.json ]; then
+            echo "::error::Expected encrypted _site_dist/data/reports.enc.json is missing!"
+            exit 1
+          fi
+          python -c "
+          import json
+          d = json.load(open('_site_dist/data/reports.enc.json', encoding='utf-8'))
+          assert d.get('encrypted') is True and 'ciphertext' in d and 'reports' not in d
+          print('Verified AES-256-GCM envelope in _site_dist/data/reports.enc.json')
+          "
+
+      - name: Remove temporary engine checkout
+        if: always()
+        run: rm -rf _reporter_engine
+
+      - name: Commit generated Markdown reports & encrypted archive back to Daily-Log
+        if: ${{ inputs.commit_reports }}
+        env:
+          MARKDOWN_DIR: ${{ inputs.markdown_dir }}
+          ARCHIVE_PATH: ${{ inputs.archive_path }}
+        run: |
+          PATHS=()
+          if [ -n "$MARKDOWN_DIR" ] && [ -e "$MARKDOWN_DIR" ]; then
+            PATHS+=("$MARKDOWN_DIR")
+          fi
+          if [ -n "$ARCHIVE_PATH" ] && [ -e "$ARCHIVE_PATH" ]; then
+            PATHS+=("$ARCHIVE_PATH")
+          fi
+
+          if [ "${#PATHS[@]}" -eq 0 ]; then
+            echo "No report paths configured to commit."
+            exit 0
+          fi
+
+          git config user.name "daily-log-reporter[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- "${PATHS[@]}"
+          if git diff --cached --quiet; then
+            echo "No report changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore(reports): update weekly & monthly agent reports [skip ci]"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Configure GitHub Pages
+        if: ${{ inputs.deploy_pages }}
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        if: ${{ inputs.deploy_pages }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site_dist
+
+  deploy:
+    name: Deploy Encrypted Reports to GitHub Pages
+    needs: build
+    if: ${{ inputs.deploy_pages }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
