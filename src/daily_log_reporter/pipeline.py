@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import os
 import re
 import time
@@ -202,7 +203,7 @@ def build_adk_reporting_pipeline(
             "--- PATTERN & IMPROVEMENT INSIGHTS ---\n{pattern_insights}\n\n"
             "--- MISSED OPPORTUNITIES ---\n{missed_opportunities}\n\n"
             "--- CONSOLIDATED LONG-TERM MEMORY ---\n{long_term_memory}\n\n"
-            "--- PERIOD METRICS & DOSSIER ---\n{period_dossier}\n\n"
+            "--- DETERMINISTIC PERIOD METRICS ---\n{period_metrics_summary}\n\n"
             "REQUIREMENTS:\n"
             "1. headline: Write a sharp, editorial 8-14 word headline capturing the real story of the period.\n"
             "2. health_score: Score 0-100 honestly across execution, focus, pipeline_hygiene, follow_through, "
@@ -285,7 +286,9 @@ def _coerce_model(raw: Any, model_cls: Type[TModel], key_name: str) -> TModel:
 
 
 def _is_failover_eligible_error(exc: BaseException) -> bool:
-    """Return True if `exc` (or a nested ExceptionGroup sub-exception) is a 429/503/5xx/404 model outage."""
+    """Return True if `exc` (or a nested ExceptionGroup sub-exception) is a 429/503/5xx/404/timeout outage."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
     if isinstance(exc, BaseExceptionGroup):
         return any(_is_failover_eligible_error(sub) for sub in exc.exceptions)
     if isinstance(exc, genai_errors.APIError):
@@ -304,6 +307,7 @@ def _is_failover_eligible_error(exc: BaseException) -> bool:
             "404",
             "NOT_FOUND",
             "DEADLINE_EXCEEDED",
+            "TIMED OUT",
         )
     )
 
@@ -341,6 +345,17 @@ async def run_adk_analysis_async(
 
     dossier = redactor.redact_text(format_period_dossier(period_slice)).text
     history = redactor.redact_text(format_historical_context(period_slice)).text
+    metrics_summary = json.dumps(
+        {
+            "period_id": period_slice.spec.period_id,
+            "period_type": period_slice.spec.period_type,
+            "label": period_slice.spec.label,
+            "start_date": period_slice.spec.start_date.isoformat(),
+            "end_date": period_slice.spec.end_date.isoformat(),
+            "metrics": period_slice.metrics.model_dump(),
+        },
+        indent=2,
+    )
 
     session_service = create_persistent_session_service(db_path=session_db_path)
     memory_service = SqliteMemoryService(db_path=memory_db_path, redactor=redactor)
@@ -409,6 +424,7 @@ async def run_adk_analysis_async(
                         "period_dossier": dossier,
                         "historical_context": history,
                         "long_term_memory": long_term_memory,
+                        "period_metrics_summary": metrics_summary,
                     },
                 )
 
@@ -418,13 +434,19 @@ async def run_adk_analysis_async(
                     memory_service=memory_service,
                 )
 
-                try:
+                async def _drain_runner() -> None:
                     async for _event in runner.run_async(
                         user_id=user_id,
                         session_id=attempt_session_id,
                         new_message=trigger_msg,
                     ):
                         pass
+
+                try:
+                    await asyncio.wait_for(
+                        _drain_runner(),
+                        timeout=active_policy.period_timeout_seconds,
+                    )
 
                     final_session = await session_service.get_session(
                         app_name=APP_NAME,

@@ -47,7 +47,7 @@ def test_adk_pipeline_topology_and_strategic_model_routing():
     assert isinstance(synthesizer.model, Gemini)
     assert synthesizer.model.model == "gemini-3.1-pro"
     assert synthesizer.model.retry_options is not None
-    assert synthesizer.model.retry_options.attempts == 6
+    assert synthesizer.model.retry_options.attempts == 3
     assert 503 in synthesizer.model.retry_options.http_status_codes
     assert 429 in synthesizer.model.retry_options.http_status_codes
 
@@ -94,8 +94,8 @@ def test_dynamic_routing_escalates_on_monthly_window():
 
     w_route = select_routing_for_period(w_slice)
     m_route = select_routing_for_period(m_slice)
-    assert w_route.synthesis_thinking_level == "MEDIUM"
-    assert m_route.synthesis_thinking_level == "HIGH"
+    assert w_route.synthesis_thinking_level == "LOW"
+    assert m_route.synthesis_thinking_level == "MEDIUM"
 
 
 def test_adk_root_agent_and_interactive_app_exposed():
@@ -143,15 +143,16 @@ def test_retry_and_cross_model_failover_detection():
         fast_model="gemini-3.5-flash-lite",
         analysis_model="gemini-3.8-flash",
         synthesis_model="gemini-3.8-flash",
-        fallback_model="gemini-flash-latest",
+        fallback_model="gemini-3.5-flash-lite",
     )
     candidates = policy.failover_candidates()
-    assert candidates == ["gemini-flash-latest", "gemini-3.5-flash-lite"]
+    assert candidates == ["gemini-3.5-flash-lite", "gemini-flash-latest"]
 
     downgraded = policy.with_failover_model("gemini-3.5-flash-lite")
     assert downgraded.analysis_model == "gemini-3.5-flash-lite"
     assert downgraded.synthesis_model == "gemini-3.5-flash-lite"
 
+    assert _is_failover_eligible_error(TimeoutError("period attempt exceeded 90s")) is True
     assert _is_failover_eligible_error(RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")) is True
     assert _is_failover_eligible_error(RuntimeError("429 RESOURCE_EXHAUSTED")) is True
     assert _is_failover_eligible_error(ExceptionGroup("parallel", [RuntimeError("503 UNAVAILABLE")])) is True

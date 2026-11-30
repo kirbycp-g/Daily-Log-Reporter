@@ -27,20 +27,22 @@ DEFAULT_FAST_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_ANALYSIS_MODEL = "gemini-3.8-flash"
 DEFAULT_SYNTHESIS_MODEL = "gemini-3.8-flash"
 DEFAULT_COMPACTION_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_FALLBACK_MODEL = "gemini-flash-latest"
+DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_RETRY_STATUS_CODES: List[int] = [408, 429, 500, 502, 503, 504]
 
 ThinkingLevelName = Literal["LOW", "MEDIUM", "HIGH"]
 
 
 class RetryPolicy(BaseModel):
-    """Exponential backoff with jitter for transient Gemini 429/503 contention."""
+    """Bounded exponential backoff with jitter so transient 429/503s recover quickly
+    and persistent saturation fails over to a healthy model tier instead of stalling.
+    """
 
-    attempts: int = Field(default=6, ge=1, le=10)
-    initial_delay: float = Field(default=2.0, gt=0.0)
-    max_delay: float = Field(default=30.0, gt=0.0)
+    attempts: int = Field(default=3, ge=1, le=10)
+    initial_delay: float = Field(default=1.5, gt=0.0)
+    max_delay: float = Field(default=8.0, gt=0.0)
     exp_base: float = Field(default=2.0, ge=1.0)
-    jitter: float = Field(default=1.0, ge=0.0)
+    jitter: float = Field(default=0.75, ge=0.0)
     http_status_codes: List[int] = Field(default_factory=lambda: list(DEFAULT_RETRY_STATUS_CODES))
 
     def to_http_retry_options(self) -> types.HttpRetryOptions:
@@ -55,7 +57,7 @@ class RetryPolicy(BaseModel):
 
 
 class ModelRoutingPolicy(BaseModel):
-    """Per-role model, thinking budget, retry, and failover assignments across the pipeline."""
+    """Per-role model, thinking budget, retry, timeout, and failover assignments."""
 
     fast_model: str = Field(
         default_factory=lambda: os.environ.get("GEMINI_FAST_MODEL", DEFAULT_FAST_MODEL),
@@ -67,7 +69,7 @@ class ModelRoutingPolicy(BaseModel):
     )
     synthesis_model: str = Field(
         default_factory=lambda: os.environ.get("GEMINI_SYNTHESIS_MODEL", DEFAULT_SYNTHESIS_MODEL),
-        description="High-reasoning model for executive synthesis, scoring & prioritization.",
+        description="Executive reasoning model for synthesis, scoring & prioritization.",
     )
     compaction_model: str = Field(
         default_factory=lambda: os.environ.get("GEMINI_COMPACTION_MODEL", DEFAULT_COMPACTION_MODEL),
@@ -75,17 +77,22 @@ class ModelRoutingPolicy(BaseModel):
     )
     fallback_model: str = Field(
         default_factory=lambda: os.environ.get("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL),
-        description="Fallback model alias if a pinned model tier is unavailable or saturated (503/429).",
+        description="Separate lower-contention fallback model if the primary tier hits 503/429 or times out.",
     )
     analysis_thinking_level: ThinkingLevelName = "LOW"
-    synthesis_thinking_level: ThinkingLevelName = "MEDIUM"
+    synthesis_thinking_level: ThinkingLevelName = "LOW"
     temperature: float = 0.2
+    period_timeout_seconds: float = Field(
+        default=90.0,
+        gt=5.0,
+        description="Per-attempt timeout (seconds) before tripping automatic cross-model failover.",
+    )
     retry: RetryPolicy = Field(default_factory=RetryPolicy)
 
     def failover_candidates(self) -> List[str]:
-        """Ordered deduplicated fallback models to try if the primary routed tier hits 503/429/404."""
+        """Ordered deduplicated fallback models (separate serving pools first) on 503/429/timeout."""
         candidates: List[str] = []
-        for m in (self.fallback_model, self.fast_model, DEFAULT_FAST_MODEL):
+        for m in (self.fallback_model, self.fast_model, DEFAULT_FAST_MODEL, "gemini-flash-latest"):
             if m and m not in candidates:
                 candidates.append(m)
         return candidates
@@ -148,11 +155,11 @@ def select_routing_for_period(
     )
 
     if is_high_complexity:
-        policy.analysis_thinking_level = "MEDIUM"
-        policy.synthesis_thinking_level = "HIGH"
-    else:
         policy.analysis_thinking_level = "LOW"
         policy.synthesis_thinking_level = "MEDIUM"
+    else:
+        policy.analysis_thinking_level = "LOW"
+        policy.synthesis_thinking_level = "LOW"
 
     get_logger("routing").info(
         "Selected strategic model routing policy for period.",

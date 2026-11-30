@@ -158,6 +158,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         memory_db = Path(args.memory_db) if args.memory_db else None
 
         new_reports = []
+        active_routing_policy = routing_policy
         for idx, spec in enumerate(specs):
             is_closed = spec.end_date < ref_date
             if not args.force and is_closed and spec.period_id in bundle.reports:
@@ -187,11 +188,26 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             )
             report = analyze_period(
                 p_slice,
-                routing=routing_policy,
+                routing=active_routing_policy,
                 mock_llm=args.mock_llm,
                 session_db_path=session_db,
                 memory_db_path=memory_db,
             )
+            # Sticky circuit-breaker: if this period failed over off a saturated tier,
+            # reuse the healthy fallback model for remaining periods in this batch run.
+            if not args.mock_llm and active_routing_policy.analysis_model not in report.model_used:
+                for cand in active_routing_policy.failover_candidates():
+                    if f"analysis={cand}" in report.model_used:
+                        log.info(
+                            "Applying sticky failover model to remaining periods in this batch.",
+                            extra={
+                                "event": "sticky_model_failover",
+                                "period_id": spec.period_id,
+                                "details": {"healthy_model": cand},
+                            },
+                        )
+                        active_routing_policy = active_routing_policy.with_failover_model(cand)
+                        break
             new_reports.append(report)
 
         # Human-in-the-Loop (HITL) review gate prior to encrypting & publishing
