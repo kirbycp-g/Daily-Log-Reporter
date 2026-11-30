@@ -15,11 +15,14 @@ from google.adk.agents import LlmAgent
 from google.adk.agents.context_cache_config import ContextCacheConfig
 from google.adk.apps.app import App, EventsCompactionConfig, ResumabilityConfig
 from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
-from google.adk.models.google_llm import Gemini
 
 from daily_log_reporter.pipeline import APP_NAME, ensure_gemini_env
 from daily_log_reporter.plugins import DailyLogGovernancePlugin
-from daily_log_reporter.routing import DEFAULT_ANALYSIS_MODEL, DEFAULT_COMPACTION_MODEL
+from daily_log_reporter.routing import (
+    DEFAULT_ANALYSIS_MODEL,
+    DEFAULT_COMPACTION_MODEL,
+    build_gemini_model,
+)
 from daily_log_reporter.tools import (
     get_daily_log_dossier,
     propose_backlog_promotion,
@@ -38,7 +41,7 @@ INTERACTIVE_TOOLS = [
 
 root_agent = LlmAgent(
     name="DailyLogReporterAssistant",
-    model=os.environ.get("GEMINI_ANALYSIS_MODEL", DEFAULT_ANALYSIS_MODEL),
+    model=build_gemini_model(os.environ.get("GEMINI_ANALYSIS_MODEL", DEFAULT_ANALYSIS_MODEL)),
     description=(
         "Interactive Google ADK work-intelligence assistant with guided tool recovery, "
         "long-term memory recall, guardrails, and HITL backlog promotion confirmation."
@@ -72,7 +75,7 @@ app = App(
         compaction_interval=6,
         overlap_size=2,
         summarizer=LlmEventSummarizer(
-            llm=Gemini(model=os.environ.get("GEMINI_COMPACTION_MODEL", DEFAULT_COMPACTION_MODEL))
+            llm=build_gemini_model(os.environ.get("GEMINI_COMPACTION_MODEL", DEFAULT_COMPACTION_MODEL))
         ),
     ),
     context_cache_config=ContextCacheConfig(

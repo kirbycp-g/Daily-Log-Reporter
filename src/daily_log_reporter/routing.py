@@ -14,8 +14,9 @@ running a single homogeneous model across every task:
 from __future__ import annotations
 
 import os
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 
+from google.adk.models.google_llm import Gemini
 from google.genai import types
 from pydantic import BaseModel, Field
 
@@ -27,12 +28,34 @@ DEFAULT_ANALYSIS_MODEL = "gemini-3.8-flash"
 DEFAULT_SYNTHESIS_MODEL = "gemini-3.8-flash"
 DEFAULT_COMPACTION_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODEL = "gemini-flash-latest"
+DEFAULT_RETRY_STATUS_CODES: List[int] = [408, 429, 500, 502, 503, 504]
 
 ThinkingLevelName = Literal["LOW", "MEDIUM", "HIGH"]
 
 
+class RetryPolicy(BaseModel):
+    """Exponential backoff with jitter for transient Gemini 429/503 contention."""
+
+    attempts: int = Field(default=6, ge=1, le=10)
+    initial_delay: float = Field(default=2.0, gt=0.0)
+    max_delay: float = Field(default=30.0, gt=0.0)
+    exp_base: float = Field(default=2.0, ge=1.0)
+    jitter: float = Field(default=1.0, ge=0.0)
+    http_status_codes: List[int] = Field(default_factory=lambda: list(DEFAULT_RETRY_STATUS_CODES))
+
+    def to_http_retry_options(self) -> types.HttpRetryOptions:
+        return types.HttpRetryOptions(
+            attempts=self.attempts,
+            initial_delay=self.initial_delay,
+            max_delay=self.max_delay,
+            exp_base=self.exp_base,
+            jitter=self.jitter,
+            http_status_codes=list(self.http_status_codes),
+        )
+
+
 class ModelRoutingPolicy(BaseModel):
-    """Per-role model and reasoning budget assignments across the multi-agent pipeline."""
+    """Per-role model, thinking budget, retry, and failover assignments across the pipeline."""
 
     fast_model: str = Field(
         default_factory=lambda: os.environ.get("GEMINI_FAST_MODEL", DEFAULT_FAST_MODEL),
@@ -52,11 +75,31 @@ class ModelRoutingPolicy(BaseModel):
     )
     fallback_model: str = Field(
         default_factory=lambda: os.environ.get("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL),
-        description="Fallback model alias if a pinned model tier is unavailable.",
+        description="Fallback model alias if a pinned model tier is unavailable or saturated (503/429).",
     )
     analysis_thinking_level: ThinkingLevelName = "LOW"
     synthesis_thinking_level: ThinkingLevelName = "MEDIUM"
     temperature: float = 0.2
+    retry: RetryPolicy = Field(default_factory=RetryPolicy)
+
+    def failover_candidates(self) -> List[str]:
+        """Ordered deduplicated fallback models to try if the primary routed tier hits 503/429/404."""
+        candidates: List[str] = []
+        for m in (self.fallback_model, self.fast_model, DEFAULT_FAST_MODEL):
+            if m and m not in candidates:
+                candidates.append(m)
+        return candidates
+
+    def with_failover_model(self, failover_model: str) -> "ModelRoutingPolicy":
+        """Create a downgraded policy routing all tiers to an available fallback model."""
+        return self.model_copy(
+            update={
+                "fast_model": failover_model,
+                "analysis_model": failover_model,
+                "synthesis_model": failover_model,
+                "compaction_model": failover_model,
+            }
+        )
 
     def describe(self) -> str:
         """Compact summary label persisted in report metadata."""
@@ -64,6 +107,15 @@ class ModelRoutingPolicy(BaseModel):
             f"routed(fast={self.fast_model}, analysis={self.analysis_model}, "
             f"synthesis={self.synthesis_model}[{self.synthesis_thinking_level.lower()}])"
         )
+
+
+def build_gemini_model(
+    model_name: str,
+    retry: Optional[RetryPolicy] = None,
+) -> Gemini:
+    """Wrap a model ID in an ADK Gemini instance with HTTP exponential-backoff retries."""
+    retry_cfg = (retry or RetryPolicy()).to_http_retry_options()
+    return Gemini(model=model_name, retry_options=retry_cfg)
 
 
 def build_generate_config(

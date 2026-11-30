@@ -5,12 +5,14 @@ from __future__ import annotations
 import datetime
 from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
 from google.adk.apps.app import App
+from google.adk.models.google_llm import Gemini
 
 from daily_log_reporter.agent import app as interactive_app
 from daily_log_reporter.agent import root_agent
 from daily_log_reporter.parser import parse_log_files_map, slice_period
 from daily_log_reporter.periods import month_period_for_date, week_period_for_date
 from daily_log_reporter.pipeline import (
+    _is_failover_eligible_error,
     analyze_period,
     build_adk_reporting_app,
     build_adk_reporting_pipeline,
@@ -42,7 +44,12 @@ def test_adk_pipeline_topology_and_strategic_model_routing():
     assert isinstance(synthesizer, LlmAgent)
     assert synthesizer.output_schema is ExecutiveSynthesisOutput
     assert synthesizer.output_key == "executive_synthesis"
-    assert synthesizer.model == "gemini-3.1-pro"
+    assert isinstance(synthesizer.model, Gemini)
+    assert synthesizer.model.model == "gemini-3.1-pro"
+    assert synthesizer.model.retry_options is not None
+    assert synthesizer.model.retry_options.attempts == 6
+    assert 503 in synthesizer.model.retry_options.http_status_codes
+    assert 429 in synthesizer.model.retry_options.http_status_codes
 
     assert len(parallel_squad.sub_agents) == 3
     names = [a.name for a in parallel_squad.sub_agents]
@@ -52,7 +59,11 @@ def test_adk_pipeline_topology_and_strategic_model_routing():
         "MissedOpportunitiesAgent",
     ]
     # Strategic routing assigns fast tier to WorkSummaryAgent and analysis tier to specialist forensics
-    models = [a.model for a in parallel_squad.sub_agents]
+    for agent in parallel_squad.sub_agents:
+        assert isinstance(agent.model, Gemini)
+        assert agent.model.retry_options is not None
+        assert 503 in agent.model.retry_options.http_status_codes
+    models = [a.model.model for a in parallel_squad.sub_agents]
     assert models == ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.8-flash"]
 
     schemas = [a.output_schema for a in parallel_squad.sub_agents]
@@ -125,3 +136,23 @@ def test_empty_period_handled_cleanly():
     report = analyze_period(p_slice, mock_llm=True)
     assert report.metrics.logged_days == 0
     assert report.executive_synthesis.health_score.overall == 0
+
+
+def test_retry_and_cross_model_failover_detection():
+    policy = ModelRoutingPolicy(
+        fast_model="gemini-3.5-flash-lite",
+        analysis_model="gemini-3.8-flash",
+        synthesis_model="gemini-3.8-flash",
+        fallback_model="gemini-flash-latest",
+    )
+    candidates = policy.failover_candidates()
+    assert candidates == ["gemini-flash-latest", "gemini-3.5-flash-lite"]
+
+    downgraded = policy.with_failover_model("gemini-3.5-flash-lite")
+    assert downgraded.analysis_model == "gemini-3.5-flash-lite"
+    assert downgraded.synthesis_model == "gemini-3.5-flash-lite"
+
+    assert _is_failover_eligible_error(RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")) is True
+    assert _is_failover_eligible_error(RuntimeError("429 RESOURCE_EXHAUSTED")) is True
+    assert _is_failover_eligible_error(ExceptionGroup("parallel", [RuntimeError("503 UNAVAILABLE")])) is True
+    assert _is_failover_eligible_error(ValueError("malformed pydantic schema")) is False

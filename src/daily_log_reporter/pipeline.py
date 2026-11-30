@@ -19,8 +19,8 @@ from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
 from google.adk.agents.context_cache_config import ContextCacheConfig
 from google.adk.apps.app import App, EventsCompactionConfig, ResumabilityConfig
 from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
-from google.adk.models.google_llm import Gemini
 from google.adk.runners import Runner
+from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel
 
@@ -47,6 +47,7 @@ from daily_log_reporter.plugins import DailyLogGovernancePlugin
 from daily_log_reporter.routing import (
     DEFAULT_ANALYSIS_MODEL,
     ModelRoutingPolicy,
+    build_gemini_model,
     build_generate_config,
     select_routing_for_period,
 )
@@ -102,7 +103,7 @@ def build_adk_reporting_pipeline(
 
     work_summary_agent = LlmAgent(
         name="WorkSummaryAgent",
-        model=policy.fast_model,
+        model=build_gemini_model(policy.fast_model, retry=policy.retry),
         description="Synthesizes completed tasks, unlogged scratchpad wins, workstream progress, and pipeline drift.",
         instruction=(
             "You are an executive chief-of-staff analyst reviewing a structured Daily-Log dossier.\n"
@@ -126,7 +127,7 @@ def build_adk_reporting_pipeline(
 
     pattern_agent = LlmAgent(
         name="PatternAndImprovementAgent",
-        model=policy.analysis_model,
+        model=build_gemini_model(policy.analysis_model, retry=policy.retry),
         description="Detects repeated tasks, chronic rollover toil, workflow friction, and automation opportunities.",
         instruction=(
             "You are an operations & developer-productivity specialist auditing a work log for repeatable toil "
@@ -155,7 +156,7 @@ def build_adk_reporting_pipeline(
 
     opportunities_agent = LlmAgent(
         name="MissedOpportunitiesAgent",
-        model=policy.analysis_model,
+        model=build_gemini_model(policy.analysis_model, retry=policy.retry),
         description="Forensically audits scratchpad notes, blockers, and pipeline to catch missed opportunities and dropped threads.",
         instruction=(
             "You are a sharp strategic advisor performing a forensic audit of daily work logs to catch "
@@ -191,7 +192,7 @@ def build_adk_reporting_pipeline(
 
     synthesizer_agent = LlmAgent(
         name="ExecutiveSynthesizerAgent",
-        model=policy.synthesis_model,
+        model=build_gemini_model(policy.synthesis_model, retry=policy.retry),
         description="Synthesizes specialist agent analyses into a headline, transparent health score, priority actions, and standup points.",
         instruction=(
             "You are a senior executive coach synthesizing three specialist agent reports into a cohesive "
@@ -238,7 +239,9 @@ def build_adk_reporting_app(
         EventsCompactionConfig(
             compaction_interval=4,
             overlap_size=1,
-            summarizer=LlmEventSummarizer(llm=Gemini(model=policy.compaction_model)),
+            summarizer=LlmEventSummarizer(
+                llm=build_gemini_model(policy.compaction_model, retry=policy.retry)
+            ),
         )
         if enable_compaction
         else None
@@ -281,6 +284,30 @@ def _coerce_model(raw: Any, model_cls: Type[TModel], key_name: str) -> TModel:
     raise ValueError(f"Missing or invalid ADK output in session state for key '{key_name}': {type(raw)!r}")
 
 
+def _is_failover_eligible_error(exc: BaseException) -> bool:
+    """Return True if `exc` (or a nested ExceptionGroup sub-exception) is a 429/503/5xx/404 model outage."""
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_is_failover_eligible_error(sub) for sub in exc.exceptions)
+    if isinstance(exc, genai_errors.APIError):
+        code = getattr(exc, "code", None)
+        if code in (404, 408, 429, 500, 502, 503, 504):
+            return True
+    msg = str(exc).upper()
+    return any(
+        token in msg
+        for token in (
+            "503",
+            "UNAVAILABLE",
+            "HIGH DEMAND",
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "404",
+            "NOT_FOUND",
+            "DEADLINE_EXCEEDED",
+        )
+    )
+
+
 async def run_adk_analysis_async(
     period_slice: PeriodSlice,
     *,
@@ -289,8 +316,8 @@ async def run_adk_analysis_async(
     memory_db_path: Optional[Path] = None,
     redactor: PIIRedactor = DEFAULT_REDACTOR,
 ) -> Tuple[PeriodReport, DailyLogGovernancePlugin]:
-    """Execute the live Google ADK App with persistent sessions, memory recall,
-    guardrails, OTEL tracing, and async background memory consolidation.
+    """Execute the live Google ADK App with HTTP backoff retries, cross-model failover,
+    persistent sessions, memory recall, guardrails, OTEL tracing, and background consolidation.
     """
     ensure_gemini_env()
     if not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")):
@@ -320,7 +347,13 @@ async def run_adk_analysis_async(
     consolidator = BackgroundMemoryConsolidator(memory_service)
 
     user_id = "daily_log_owner"
-    session_id = f"report_{period_slice.spec.period_id}_{uuid.uuid4().hex[:8]}"
+
+    # Build ordered routing chain: primary strategic routing -> failover candidates on 503/429/404
+    attempt_policies: List[ModelRoutingPolicy] = [effective_routing]
+    for fb_model in effective_routing.failover_candidates():
+        fb_policy = effective_routing.with_failover_model(fb_model)
+        if fb_policy.describe() != effective_routing.describe():
+            attempt_policies.append(fb_policy)
 
     with tracer.start_as_current_span(
         "period.analyze_adk",
@@ -331,6 +364,7 @@ async def run_adk_analysis_async(
                 "routing.fast_model": effective_routing.fast_model,
                 "routing.analysis_model": effective_routing.analysis_model,
                 "routing.synthesis_model": effective_routing.synthesis_model,
+                "routing.retry_attempts": effective_routing.retry.attempts,
             },
             redactor=redactor,
         ),
@@ -341,28 +375,6 @@ async def run_adk_analysis_async(
                 app_name=APP_NAME,
                 user_id=user_id,
                 query=f"{period_slice.spec.period_type} {' '.join(w.workstream for w in period_slice.metrics.workstream_breakdown)}",
-            )
-
-            app, plugin = build_adk_reporting_app(
-                routing=effective_routing,
-                governance_plugin=plugin,
-            )
-
-            await session_service.create_session(
-                app_name=APP_NAME,
-                user_id=user_id,
-                session_id=session_id,
-                state={
-                    "period_dossier": dossier,
-                    "historical_context": history,
-                    "long_term_memory": long_term_memory,
-                },
-            )
-
-            runner = Runner(
-                app=app,
-                session_service=session_service,
-                memory_service=memory_service,
             )
 
             trigger_msg = types.Content(
@@ -377,19 +389,78 @@ async def run_adk_analysis_async(
                 ],
             )
 
-            async for _event in runner.run_async(
-                user_id=user_id,
-                session_id=session_id,
-                new_message=trigger_msg,
-            ):
-                pass
+            final_session = None
+            succeeded_policy = effective_routing
+            last_error: Optional[BaseException] = None
 
-            final_session = await session_service.get_session(
-                app_name=APP_NAME,
-                user_id=user_id,
-                session_id=session_id,
-            )
+            for attempt_idx, active_policy in enumerate(attempt_policies):
+                attempt_session_id = f"report_{period_slice.spec.period_id}_a{attempt_idx}_{uuid.uuid4().hex[:6]}"
+                attempt_plugin = DailyLogGovernancePlugin(redactor=redactor)
+                app, plugin = build_adk_reporting_app(
+                    routing=active_policy,
+                    governance_plugin=attempt_plugin,
+                )
+
+                await session_service.create_session(
+                    app_name=APP_NAME,
+                    user_id=user_id,
+                    session_id=attempt_session_id,
+                    state={
+                        "period_dossier": dossier,
+                        "historical_context": history,
+                        "long_term_memory": long_term_memory,
+                    },
+                )
+
+                runner = Runner(
+                    app=app,
+                    session_service=session_service,
+                    memory_service=memory_service,
+                )
+
+                try:
+                    async for _event in runner.run_async(
+                        user_id=user_id,
+                        session_id=attempt_session_id,
+                        new_message=trigger_msg,
+                    ):
+                        pass
+
+                    final_session = await session_service.get_session(
+                        app_name=APP_NAME,
+                        user_id=user_id,
+                        session_id=attempt_session_id,
+                    )
+                    succeeded_policy = active_policy
+                    break
+                except BaseException as exc:
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    last_error = exc
+                    has_next = attempt_idx + 1 < len(attempt_policies)
+                    if has_next and _is_failover_eligible_error(exc):
+                        next_policy = attempt_policies[attempt_idx + 1]
+                        backoff = min(2.0 * (attempt_idx + 1), 6.0)
+                        log.warning(
+                            "Primary model tier saturated/unavailable after HTTP retries; failing over to fallback tier.",
+                            extra={
+                                "event": "model_failover",
+                                "period_id": period_slice.spec.period_id,
+                                "details": {
+                                    "failed_routing": active_policy.describe(),
+                                    "next_routing": next_policy.describe(),
+                                    "backoff_seconds": backoff,
+                                    "error": redactor.redact_text(str(exc)).text[:300],
+                                },
+                            },
+                        )
+                        await asyncio.sleep(backoff)
+                        continue
+                    raise
+
             if final_session is None:
+                if last_error is not None:
+                    raise last_error
                 raise RuntimeError("Persistent ADK session could not be reloaded after pipeline execution.")
 
             state = final_session.state
@@ -405,7 +476,7 @@ async def run_adk_analysis_async(
                 start_date=period_slice.spec.start_date.isoformat(),
                 end_date=period_slice.spec.end_date.isoformat(),
                 generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                model_used=effective_routing.describe(),
+                model_used=succeeded_policy.describe(),
                 agent_framework="Google ADK (App + Persistent DB + Memory + Guardrails)",
                 metrics=period_slice.metrics,
                 completed_tasks=period_slice.completed_tasks,
@@ -418,7 +489,6 @@ async def run_adk_analysis_async(
                 executive_synthesis=synthesis,
             )
 
-            # Schedule non-blocking background memory consolidation, then flush cleanly before closing DB
             consolidator.schedule_consolidation(
                 app_name=APP_NAME,
                 user_id=user_id,
@@ -440,7 +510,7 @@ async def run_adk_analysis_async(
                     ),
                     status="succeeded",
                     latency_ms=latency_ms,
-                    model=effective_routing.describe(),
+                    model=succeeded_policy.describe(),
                     redactions_count=plugin.total_redactions,
                     metadata={"period_id": period_slice.spec.period_id, "guardrail_blocks": plugin.guardrail_blocks},
                 ),

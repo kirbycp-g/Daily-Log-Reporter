@@ -148,6 +148,8 @@ class DailyLogGovernancePlugin(BasePlugin):
             span.set_status(Status(StatusCode.OK if status == "succeeded" else StatusCode.ERROR, outcome))
             span.end()
 
+        raw_model = getattr(agent, "model", None)
+        model_label = getattr(raw_model, "model", None) or (str(raw_model) if raw_model else None)
         self._record(
             IntentOutcomeRecord(
                 actor=agent.name,
@@ -156,7 +158,7 @@ class DailyLogGovernancePlugin(BasePlugin):
                 outcome=outcome,
                 status=status,
                 latency_ms=latency_ms,
-                model=str(getattr(agent, "model", "")) or None,
+                model=model_label,
                 metadata={"output_key": output_key},
             )
         )

@@ -9,6 +9,7 @@ import datetime
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -157,7 +158,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         memory_db = Path(args.memory_db) if args.memory_db else None
 
         new_reports = []
-        for spec in specs:
+        for idx, spec in enumerate(specs):
             is_closed = spec.end_date < ref_date
             if not args.force and is_closed and spec.period_id in bundle.reports:
                 log.info(
@@ -165,6 +166,9 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                     extra={"event": "period_cached_skip", "period_id": spec.period_id},
                 )
                 continue
+
+            if idx > 0 and not args.mock_llm and args.period_delay_seconds > 0:
+                time.sleep(args.period_delay_seconds)
 
             p_slice = slice_period(parsed_repo, spec)
             log.info(
@@ -303,6 +307,12 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--fast-model", default=None, help="Override fast tier model (WorkSummary & Compaction).")
     gen.add_argument("--analysis-model", default=None, help="Override specialist analysis tier model.")
     gen.add_argument("--synthesis-model", default=None, help="Override executive synthesis tier model.")
+    gen.add_argument(
+        "--period-delay-seconds",
+        type=float,
+        default=1.5,
+        help="Pacing delay between consecutive multi-period live LLM runs to reduce burst contention (default: 1.5).",
+    )
 
     # Persistence, Observability & HITL
     gen.add_argument("--session-db", default=None, help="Path to persistent SQLite ADK session database.")
